@@ -98,8 +98,8 @@ state. The stream decoder remains part of the browser entry for streamed respons
 
 The prepared document header is available immediately after shell hooks and response metadata
 are finalized. Later React/data chunks remain pull-based, including with `onResponse` and
-diagnostics. Managed Express flushes each compressed chunk; see
-[streamed HTML and compression](/guide/deployment#streamed-html-and-compression).
+diagnostics. Managed Express and the managed node server flush compressed output as it is
+written; see [streamed HTML and compression](/guide/deployment#streamed-html-and-compression).
 
 ## `onShellReady`
 

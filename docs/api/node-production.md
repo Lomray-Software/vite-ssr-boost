@@ -38,7 +38,7 @@ neither Vite nor Express.
 
 ```ts
 interface ICreateProductionServerOptions extends IPrepareProductionOptions, ILifecycleOptions {
-  compression?: boolean | { format?: 'gzip' | 'deflate' }; // Default: false
+  compression?: boolean | INodeCompressionOptions; // Default: false
   https?: https.ServerOptions;
   logger?: IErrorLogger;
 }
@@ -51,19 +51,56 @@ interface IProductionServer extends IProductionApp {
 }
 
 function createProductionServer(options?: ICreateProductionServerOptions): Promise<IProductionServer>;
+
+interface INodeCompressionOptions {
+  format?: 'br' | 'gzip' | 'deflate'; // Pin one encoding; default: negotiate all three
+  threshold?: number; // Default: 1024 bytes, applied when Content-Length is known
+  brotliQuality?: number; // 0-11, default: 4
+  gzipLevel?: number; // 0-9 for gzip and deflate, default: 6
+}
 ```
 
 Requests pass through health probes, client files, then SSR, which receives only what the file
-server skipped. `compression` applies to rendered documents only. `listen` is `lifecycle.listen`:
+server skipped. `compression` encodes rendered documents as they stream. Client files are never
+compressed at request time: they are served from the `.br` and `.gz` files the build wrote with the
+plugin's [`compress`](/api/plugin#compress) option, as described under
+[`serveStatic`](#servestatic). `listen` is `lifecycle.listen`:
 it resolves with the bound address, rejects bind errors and rejects once `close()` has started.
 `close` is `lifecycle.close`. The server does not subscribe to process signals; call
 `lifecycle.handleSignals()` when your process owns them.
 
 Compression never re-encodes an answer the handler already shaped: a response with
-`Content-Encoding`, `Content-Range`, `Cache-Control: no-transform`, a 204, 206 or 304 status, or a
-`HEAD` request passes through unchanged. A compressed document keeps its own `Vary` values and
-every `Set-Cookie` line, and gains `Vary: Accept-Encoding`. Brotli is not offered by default; pass
-`compression: { format }` to pin one encoding.
+`Content-Encoding`, `Content-Range` or `Cache-Control: no-transform`, or a 1xx, 204, 205 or 206
+status passes through unchanged. Every other answer keeps its own `Vary` values and every
+`Set-Cookie` line, and gains `Vary: Accept-Encoding`, also when it is sent unencoded. Whenever the
+client and the server agree on an encoding, a strong `ETag` turns weak (`"v1"` becomes `W/"v1"`),
+since the encoded bytes differ from the original's. This holds also for a body below `threshold`,
+which is sent unencoded with its `Content-Length`, so a `GET`, its `HEAD` and its 304 always carry
+the same validator. An encoded answer drops `Content-Length`. A `HEAD` request and a 304 carry the
+headers of the `GET` they stand for without encoding anything: when that `GET` would be encoded,
+both lack `Content-Length`, and `HEAD` gets its `Content-Encoding` and no body, so a cache
+revalidates the representation it holds. A `GET` without a body stays unencoded.
+
+The encoding is the one with the highest `q` in `Accept-Encoding`, `*` included; at equal `q`,
+`br` wins over `gzip`, then `deflate`, so a browser that sends `gzip, deflate, br` gets Brotli and
+a client that accepts only `br` gets it too. `q=0` refuses an encoding, and so does a malformed
+`q` (`q`, `q=`, more than three decimals, above 1); `x-gzip` counts as `gzip`, and a coding listed twice keeps
+its highest `q`. An encoding is chosen only when the client rates it at least as high as identity:
+`identity, gzip;q=0.5` stays plain, while `gzip;q=0.5` alone gets gzip, because an unlisted
+identity ranks with the lowest `q` the client gave. A client that accepts no offered encoding gets
+identity; the server never answers 406. Event streams (`text/event-stream`) and types that do not shrink, such as
+images, fonts and archives, are sent as they are; a response without `Content-Type` is compressed.
+A body whose `Content-Length` is below `threshold` stays unencoded, and a streamed document, which
+has no length, is always encoded. Everything the renderer writes is flushed through the encoder
+before the event loop moves on (`BROTLI_OPERATION_FLUSH`, `Z_SYNC_FLUSH`, once per turn rather than
+once per chunk), so the browser decodes the shell before Suspense resolves, and the response still
+finishes when `close()` drains the server. A client that disconnects cancels the renderer. The
+defaults favour latency for streamed HTML; raise `brotliQuality` when documents are large and CPU
+is spare.
+
+The options are checked when the server or adapter is created: an unsupported `format`, a negative
+or non-finite `threshold`, a `brotliQuality` outside the integers 0-11 or a `gzipLevel` outside
+0-9 throws a `TypeError` at startup instead of serving identity.
 
 Error answers carry only safe headers: validators (`ETag`, `Last-Modified`), ranges
 (`Accept-Ranges`, `Content-Range`), `Content-Encoding`, `Content-Language`, `Content-Length`,
@@ -121,6 +158,7 @@ interface IServeStaticOptions {
   immutableFiles?: Iterable<string>; // Paths relative to root
   shellFile?: string; // Absolute or relative to root, default 'index.html'
   hasAccessIndexHtml?: () => boolean;
+  precompressed?: readonly ('br' | 'gzip')[]; // Default: none; prepareProduction reads the build
 }
 
 function serveStatic(options: IServeStaticOptions): TStaticMiddleware;
@@ -179,6 +217,33 @@ the mount and shell checks still run first.
 With `isSPA`, the shell file is sent with `Cache-Control: no-cache`, the same policy as the route
 fallback, whether it is reached as `/` or by its own name. This differs from the managed Express
 server, which serves that file with serve-static's revalidating default.
+
+### Precompressed files
+
+With `precompressed`, a `GET` or `HEAD` for a file that has a `.br` or `.gz` file next to it sends
+that file instead, chosen from `Accept-Encoding` as documents are (`br` wins at equal `q`). The
+answer keeps the original's `Content-Type` and `Cache-Control`, carries the variant's own
+`Content-Length`, `Content-Encoding`, `Accept-Ranges: none` and a weak `ETag` that names the
+encoding, so a cache never confuses the encoded and plain bytes. Every file that has a variant gets
+`Vary: Accept-Encoding`, also when it goes out plain. `setHeaders` runs first and sees the
+original's path; a `Vary` it sets is kept and extended, and an `ETag` it sets names the variant as
+`W/"<tag>-br"` (otherwise the tag is `W/"<size>-<mtime>-br"` from the variant file), while the plain
+file keeps the tag as set. A conditional request that fails (`If-Match`,
+`If-Unmodified-Since`) gets a 412 with neither the variant's headers nor its bytes. A request with `Range` always gets the
+original, so byte ranges stay valid. Nothing is compressed at request time.
+
+The client directory is listed once, when the middleware is created; variants added later are not
+served until restart. A variant must sit beside its original under the same name, letter case
+included, plus `.br` or `.gz`; on a case-insensitive file system a URL in another letter case is
+served plain, which caches keep apart. Directory index files and `extensions` resolve to their
+variant too.
+A URL that names a variant itself, such as `/assets/app.js.br`, is an ordinary file. The SSR shell's
+variants stay hidden as the shell does, under every `extensions` spelling and whichever encodings
+are enabled.
+
+`prepareProduction` passes the encodings `ssr-boost build` recorded in `ssr-boost.json` when the
+plugin's [`compress`](/api/plugin#compress) option is on; pass `static: { precompressed: [] }` to
+serve only the originals, or a list to serve variants you produced another way.
 
 ## `createLifecycle`
 

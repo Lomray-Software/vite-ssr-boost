@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isPrecompressedEncoding } from '@helpers/precompressed-encodings';
+import type { TPrecompressedEncoding } from '@helpers/precompressed-encodings';
 
 interface IProductionConfig {
   version: 1;
@@ -11,6 +13,8 @@ interface IProductionConfig {
   serverFile: string;
   // Missing means express: builds made before the managed node server existed.
   managedServer?: TManagedServer;
+  // Codings the build wrote next to the client files; missing means none.
+  precompressed?: TPrecompressedEncoding[];
 }
 
 type TManagedServer = 'node' | 'express';
@@ -73,7 +77,10 @@ const loadProductionConfig = (
     ['root', 'base', 'mode', 'publicDir', 'indexFile', 'serverFile'].some(
       (key) => typeof config[key as keyof IProductionConfig] !== 'string',
     ) ||
-    (config.managedServer !== undefined && !managedServers.has(config.managedServer))
+    (config.managedServer !== undefined && !managedServers.has(config.managedServer)) ||
+    (config.precompressed !== undefined &&
+      (!Array.isArray(config.precompressed) ||
+        !config.precompressed.every((encoding) => isPrecompressedEncoding(encoding))))
   ) {
     throw new Error(`Invalid production configuration: ${filename}. Run ssr-boost build again.`);
   }

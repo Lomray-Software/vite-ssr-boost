@@ -1,6 +1,7 @@
-import type { TCompression } from '@adapters/compression';
+import type { TCompress } from '@adapters/compression';
 import type { TSsrHandler } from '@core/types';
-import compressResponse from '@node/compress-response';
+import { createNodeCompression } from '@node/compress-response';
+import type { TNodeCompression } from '@node/compress-response';
 import createRequest from '@node/create-request';
 import type { TIncomingMessage, TServerResponse } from '@node/http';
 import createRequestSignal from '@node/request-signal';
@@ -11,24 +12,27 @@ type TNext = (error?: unknown) => void;
 type TNodeHandler = (req: TIncomingMessage, res: TServerResponse, next?: TNext) => Promise<void>;
 
 export interface INodeAdapterOptions {
-  compression?: TCompression;
+  compression?: TNodeCompression;
 }
 
 /**
  * Render and write a Fetch response using the Node transport.
+ * Accepts adapter options (compression is resolved per call) or a compressor
+ * prebuilt with createNodeCompression, which adapters use to validate once.
  */
 const handleRequest = async (
   handler: TSsrHandler,
   request: Request,
   res: TServerResponse,
-  { compression = false }: INodeAdapterOptions = {},
+  options: INodeAdapterOptions | TCompress = {},
 ): Promise<void> => {
-  const response = compressResponse(
+  const compress =
+    typeof options === 'function' ? options : createNodeCompression(options.compression);
+  const response = compress(
     request,
     await handler(request, {
       onEarlyHints: (headers) => writeEarlyHints(res, headers),
     }),
-    compression,
   );
 
   await writeFetchResponse(res, response);
@@ -37,7 +41,12 @@ const handleRequest = async (
 /**
  * Connect Node requests to the Fetch handler and dispose disconnect listeners.
  */
-const adapterNode = (handler: TSsrHandler, options: INodeAdapterOptions = {}): TNodeHandler => {
+const adapterNode = (
+  handler: TSsrHandler,
+  { compression }: INodeAdapterOptions = {},
+): TNodeHandler => {
+  const compress = createNodeCompression(compression);
+
   /**
    * Scope disconnect handling to the lifetime of this Node request.
    */
@@ -49,7 +58,7 @@ const adapterNode = (handler: TSsrHandler, options: INodeAdapterOptions = {}): T
         handler,
         createRequest(req, { signal: requestSignal.signal }),
         res,
-        options,
+        compress,
       );
     } catch (error) {
       if (requestSignal.signal.aborted) {

@@ -15,6 +15,7 @@ import ViteMakeAliasesPlugin from '@plugins/make-aliases';
 import ViteNormalizeRouterPlugin from '@plugins/normalize-route';
 import optimizeBrowserDependencies from '@plugins/optimize-browser-dependencies';
 import type { IBuildEntrypoint } from '@services/build';
+import type { IPrecompressOptions } from '@services/precompress';
 
 export interface IPluginOptions {
   // default: index.html
@@ -40,6 +41,8 @@ export interface IPluginOptions {
   entrypoint?: IBuildEntrypoint[];
   // Server started by the CLI (dev, start, preview). default: express
   managedServer?: 'node' | 'express';
+  // Write .br and .gz files next to client assets at build time. default: false
+  compress?: boolean | IPrecompressOptions;
 }
 
 const defaultOptions: IPluginOptions = {
@@ -49,6 +52,7 @@ const defaultOptions: IPluginOptions = {
   tsconfigAliases: true,
   spaIndex: false,
   managedServer: 'express',
+  compress: false,
 };
 
 /**

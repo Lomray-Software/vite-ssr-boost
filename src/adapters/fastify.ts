@@ -1,7 +1,7 @@
 import serializeBody from '@adapters/body';
-import type { TCompression } from '@adapters/compression';
 import type { TSsrHandler } from '@core/types';
-import compressResponse from '@node/compress-response';
+import { createNodeCompression } from '@node/compress-response';
+import type { TNodeCompression } from '@node/compress-response';
 import createRequest from '@node/create-request';
 import type { TIncomingMessage, TServerResponse } from '@node/http';
 import createRequestSignal from '@node/request-signal';
@@ -22,7 +22,7 @@ interface IFastifyReply {
 type TFastifyHandler = (request: IFastifyRequest, reply: IFastifyReply) => Promise<void>;
 
 export interface IFastifyAdapterOptions {
-  compression?: TCompression;
+  compression?: TNodeCompression;
   getBody?: (request: IFastifyRequest) => BodyInit | null | undefined;
 }
 
@@ -33,6 +33,8 @@ const adapterFastify = (
   handler: TSsrHandler,
   options: IFastifyAdapterOptions = {},
 ): TFastifyHandler => {
+  const compress = createNodeCompression(options.compression);
+
   /**
    * Render one request before handing response ownership to the raw transport.
    */
@@ -52,12 +54,11 @@ const adapterFastify = (
       }
 
       const fetchRequest = createRequest(req, requestOptions);
-      const response = compressResponse(
+      const response = compress(
         fetchRequest,
         await handler(fetchRequest, {
           onEarlyHints: (headers) => writeEarlyHints(reply.raw, headers),
         }),
-        options.compression,
       );
 
       /**

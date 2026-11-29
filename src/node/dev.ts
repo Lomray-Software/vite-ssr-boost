@@ -4,7 +4,6 @@ import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import type { Connect, InlineConfig, Plugin, ViteDevServer } from 'vite';
-import type { TCompression } from '@adapters/compression';
 import getRouteAssets from '@adapters/express/route-assets';
 import adapterNode from '@adapters/node';
 import type { IEntry, IEntryHost } from '@core/entry';
@@ -13,6 +12,7 @@ import lazyLogger from '@helpers/lazy-logger';
 import rethrowAfterCleanup from '@helpers/rethrow-after-cleanup';
 import settleAll from '@helpers/settle-all';
 import stripEntryAsync from '@helpers/strip-entry-async';
+import type { TNodeCompression } from '@node/compress-response';
 import createLifecycle, { resolveHealthPaths } from '@node/lifecycle';
 import type { ILifecycle, ILifecycleOptions, TLifecycleServer } from '@node/lifecycle';
 import renderToStream from '@node/render-to-stream';
@@ -50,7 +50,7 @@ interface IDevApp {
 }
 
 interface ICreateDevServerOptions extends Omit<IPrepareDevOptions, 'server'>, ILifecycleOptions {
-  compression?: TCompression;
+  compression?: TNodeCompression;
   logger?: IErrorLogger;
 }
 

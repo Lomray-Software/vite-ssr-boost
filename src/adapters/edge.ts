@@ -1,4 +1,4 @@
-import compressResponse from '@adapters/compression';
+import { createEdgeCompression } from '@adapters/compression';
 import type { TCompression } from '@adapters/compression';
 import headResponse from '@core/head-response';
 import type { TSsrHandler } from '@core/types';
@@ -19,11 +19,13 @@ const adapterEdge = <TPlatformArgs extends unknown[] = unknown[]>(
   handler: TSsrHandler,
   { compression = false }: IEdgeAdapterOptions = {},
 ): TEdgeHandler<TPlatformArgs> => {
+  const compress = createEdgeCompression(compression);
+
   /**
    * Apply compression and HEAD handling to the completed Fetch response.
    */
   return async (...[request]: Parameters<TEdgeHandler<TPlatformArgs>>) => {
-    return headResponse(request, compressResponse(request, await handler(request), compression));
+    return headResponse(request, compress(request, await handler(request)));
   };
 };
 

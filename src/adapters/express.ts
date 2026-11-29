@@ -4,6 +4,7 @@ import createFetchRequest from '@adapters/express/create-request';
 import { handleRequest } from '@adapters/node';
 import type { INodeAdapterOptions } from '@adapters/node';
 import type { TSsrHandler } from '@core/types';
+import { createNodeCompression } from '@node/compress-response';
 import createRequestSignal from '@node/request-signal';
 
 export interface IExpressAdapterOptions extends INodeAdapterOptions {
@@ -17,6 +18,8 @@ const adapterExpress = (
   handler: TSsrHandler,
   options: IExpressAdapterOptions = {},
 ): RequestHandler => {
+  const compress = createNodeCompression(options.compression);
+
   /**
    * Preserve Express routing semantics and dispose request listeners on completion.
    */
@@ -43,9 +46,7 @@ const adapterExpress = (
         requestOptions.body = serializeBody(req.body, req.get('Content-Type'));
       }
 
-      void handleRequest(handler, createFetchRequest(req, requestOptions), res, {
-        compression: options.compression,
-      })
+      void handleRequest(handler, createFetchRequest(req, requestOptions), res, compress)
         .catch(onError)
         .finally(requestSignal.dispose);
     } catch (error) {

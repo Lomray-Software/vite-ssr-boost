@@ -5,6 +5,9 @@ import path from 'node:path';
 import createServeStatic from 'serve-static';
 import type { ServeStaticOptions } from 'serve-static';
 import getOriginForm from '@helpers/origin-form';
+import { PRECOMPRESSED_SUFFIXES } from '@helpers/precompressed-encodings';
+import type { TPrecompressedEncoding } from '@helpers/precompressed-encodings';
+import createPrecompressed from '@node/precompressed';
 
 type TNext = (error?: unknown) => void;
 
@@ -20,6 +23,8 @@ type TFileOptions = ServeStaticOptions<ServerResponse>;
 interface IShellGuardKeys {
   /** Lowercased request path of the shell. */
   shellPath: string;
+  /** Keys that open the shell: its own and those of its `.br` / `.gz` sidecars. */
+  hidden: Set<string>;
   /** Lowercased extensions as send appends them, each listed once. */
   extensions: string[];
 }
@@ -62,6 +67,12 @@ interface IServeStaticOptions {
   shellFile?: string;
   /** SSR builds hide the raw HTML shell unless this returns true. */
   hasAccessIndexHtml?: () => boolean;
+  /**
+   * Send `.br` / `.gz` files built next to the originals to clients that accept them; at equal
+   * client quality br wins over gzip. Range requests get the original. Files are indexed once
+   * at startup with exact case, so the directory must not change afterwards.
+   */
+  precompressed?: readonly TPrecompressedEncoding[];
 }
 
 const FILE_OPTION_KEYS = [
@@ -85,6 +96,7 @@ const SERVER_OPTION_KEYS = [
   'immutableFiles',
   'shellFile',
   'hasAccessIndexHtml',
+  'precompressed',
 ] as const;
 const DECLARED_KEYS: ReadonlySet<string> = new Set([...FILE_OPTION_KEYS, ...SERVER_OPTION_KEYS]);
 const WELL_KNOWN = '/.well-known/';
@@ -134,21 +146,33 @@ const getShellKey = (pathname: string, isWindows = process.platform === 'win32')
 
 /**
  * Shell key and the configured extensions, canonicalized like a request key, so on Windows a
- * shell named `index.html.` or an extension written `html.` match what the disk opens.
+ * shell named `index.html.` or an extension written `html.` match what the disk opens. A
+ * precompressed sidecar holds the shell too, so its keys are hidden whatever the server serves.
  */
 const getShellGuardKeys = (
   shellPath: string,
   extensions: unknown,
   isWindows = process.platform === 'win32',
-): IShellGuardKeys => ({
-  shellPath: getShellKey(shellPath, isWindows),
-  extensions: Array.isArray(extensions)
-    ? [...new Set(extensions.map((ext) => normalizeExtension(ext, isWindows)))]
-    : [],
-});
+): IShellGuardKeys => {
+  const key = getShellKey(shellPath, isWindows);
+  const suffixes = Object.values(PRECOMPRESSED_SUFFIXES);
+
+  return {
+    shellPath: key,
+    hidden: new Set([
+      key,
+      ...suffixes.map((suffix) => getShellKey(`${shellPath}${suffix}`, isWindows)),
+      ...suffixes.map((suffix) => getShellKey(`${key}${suffix}`, isWindows)),
+    ]),
+    extensions: Array.isArray(extensions)
+      ? [...new Set(extensions.map((ext) => normalizeExtension(ext, isWindows)))]
+      : [],
+  };
+};
 
 /**
- * Configured extensions send would append to this pathname to open the shell. send appends only
+ * Configured extensions send would append to this pathname to open the shell or one of its
+ * sidecars. send appends only
  * to a normalized path without an extension or a trailing separator, and the appended path is
  * keyed like a request, so on Windows `/page ` reaches `page .html` while `/page` only reaches
  * `page.html`.
@@ -164,8 +188,8 @@ const getAliasExtensions = (
     return [];
   }
 
-  return keys.extensions.filter(
-    (name) => getShellKey(`${normalized}.${name}`, isWindows) === keys.shellPath,
+  return keys.extensions.filter((name) =>
+    keys.hidden.has(getShellKey(`${normalized}.${name}`, isWindows)),
   );
 };
 
@@ -395,6 +419,7 @@ const serveStatic = (staticOptions: IServeStaticOptions): TStaticMiddleware => {
     immutableFiles,
     shellFile = 'index.html',
     hasAccessIndexHtml,
+    precompressed: encodings,
     ...options
   } = readServeStaticOptions(staticOptions) as IServeStaticOptions;
   const mount = normalizeBasename(basename);
@@ -423,6 +448,29 @@ const serveStatic = (staticOptions: IServeStaticOptions): TStaticMiddleware => {
 
   if (setHeaders) {
     fileOptions.setHeaders = setHeaders;
+  }
+
+  const isWindows = process.platform === 'win32';
+  const shellRelative = path.relative(resolvedRoot, path.resolve(resolvedRoot, shellFile));
+  const isShellInside =
+    !isSPA &&
+    shellRelative !== '' &&
+    shellRelative !== '..' &&
+    !shellRelative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(shellRelative);
+  // Variants wrap the cache policy, so it and the caller's hook see the original file. The shell
+  // is never negotiated; the shell guard hides it and its sidecars.
+  const precompressed = encodings
+    ? createPrecompressed(resolvedRoot, encodings, fileOptions, {
+        toKey: (pathname) => getShellKey(pathname, isWindows),
+        hidden: isShellInside
+          ? getShellKey(`/${shellRelative.split(path.sep).join('/')}`, isWindows)
+          : undefined,
+      })
+    : undefined;
+
+  if (precompressed) {
+    fileOptions.setHeaders = precompressed.setHeaders;
   }
 
   const wellKnownOptions: TFileOptions = {
@@ -469,7 +517,7 @@ const serveStatic = (staticOptions: IServeStaticOptions): TStaticMiddleware => {
     const isShell =
       guard !== undefined &&
       pathname !== undefined &&
-      getShellKey(pathname, guard.isWindows) === guard.keys.shellPath;
+      guard.keys.hidden.has(getShellKey(pathname, guard.isWindows));
     const aliasNames =
       guard === undefined || pathname === undefined || isShell
         ? []
@@ -490,7 +538,21 @@ const serveStatic = (staticOptions: IServeStaticOptions): TStaticMiddleware => {
     // serve-static builds directory redirects from originalUrl, so a client host never leaks in,
     // also when Express or Connect already copied an absolute-form target there.
     req.originalUrl = originalUrl === undefined ? target : (getOriginForm(originalUrl) ?? target);
-    req.url = mountedUrl;
+
+    const server = fileServer ?? serve;
+    // An alias server skips extensions that lead to the shell, so its file is left to send.
+    const variantUrl =
+      pathname === undefined || aliasNames.length
+        ? undefined
+        : precompressed?.rewrite(res, {
+            method: req.method,
+            url: mountedUrl,
+            pathname,
+            headers: req.headers,
+            extensions: server === serveWellKnown ? wellKnownOptions.extensions : extensions,
+          });
+
+    req.url = variantUrl ?? mountedUrl;
 
     /**
      * Hand the untouched request to the next middleware.
@@ -501,7 +563,33 @@ const serveStatic = (staticOptions: IServeStaticOptions): TStaticMiddleware => {
       next(error);
     };
 
-    (fileServer ?? serve)(req, res, restore);
+    if (!variantUrl) {
+      server(req, res, restore);
+
+      return;
+    }
+
+    /**
+     * A variant removed after startup falls back to the original instead of the router. Once
+     * the variant was described, its headers name the coding, so only the error may follow: a
+     * failed precondition stays a 412 and never becomes the original's bytes.
+     */
+    const retry: TNext = (error) => {
+      const isDescribed = precompressed?.isDescribed(res) === true;
+
+      precompressed?.release(res);
+
+      if (res.headersSent || isDescribed) {
+        restore(error);
+
+        return;
+      }
+
+      req.url = mountedUrl;
+      server(req, res, restore);
+    };
+
+    server(req, res, retry);
   };
 };
 
