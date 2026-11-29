@@ -21,7 +21,7 @@ Vite is imported when a helper runs, so production code that never calls them do
 
 ```ts
 interface ICreateDevServerOptions extends Omit<IPrepareDevOptions, 'server'>, ILifecycleOptions {
-  compression?: boolean | { format?: 'gzip' | 'deflate' }; // Default: false
+  compression?: boolean | INodeCompressionOptions; // Default: false, see createProductionServer
   logger?: IErrorLogger;
 }
 

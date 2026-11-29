@@ -56,6 +56,23 @@ describe('production build configuration', () => {
     expect(loadProductionConfig(directory)).toEqual({ ...config, root: directory });
   });
 
+  it('keeps the codings the build wrote next to the client files', () => {
+    const config = {
+      version: 1,
+      root: '..',
+      base: '/',
+      mode: 'production',
+      publicDir: 'client',
+      indexFile: 'client/index.html',
+      serverFile: 'server/server.js',
+      precompressed: ['br', 'gzip'],
+    };
+
+    fs.writeFileSync(path.join(directory, 'server/ssr-boost.json'), JSON.stringify(config));
+
+    expect(loadProductionConfig(directory)).toEqual({ ...config, root: directory });
+  });
+
   it.each([
     null,
     { version: 2 },
@@ -70,6 +87,16 @@ describe('production build configuration', () => {
       serverFile: 'server/server.js',
       managedServer: 'fastify',
     },
+    ...[['zstd'], 'br', [null], ['__proto__']].map((precompressed) => ({
+      version: 1,
+      root: '..',
+      base: '/',
+      mode: 'production',
+      publicDir: 'client',
+      indexFile: 'client/index.html',
+      serverFile: 'server/server.js',
+      precompressed,
+    })),
   ])('rejects an incompatible build descriptor', (config) => {
     fs.writeFileSync(path.join(directory, 'server/ssr-boost.json'), JSON.stringify(config));
 

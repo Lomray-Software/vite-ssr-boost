@@ -11,7 +11,10 @@ import createFocusOnly from '@helpers/create-focus-only';
 import { createDevMarker } from '@helpers/dev-marker';
 import type { IPluginConfig } from '@helpers/plugin-config';
 import getPluginConfig from '@helpers/plugin-config';
+import type { TPrecompressedEncoding } from '@helpers/precompressed-encodings';
 import processStop from '@helpers/process-stop';
+import precompress, { resolvePrecompressOptions } from '@services/precompress';
+import type { IPrecompressOptions, IResolvedPrecompressOptions } from '@services/precompress';
 import type { IProductionConfig } from '@services/production-config';
 import ServerConfig from '@services/server-config';
 import SsrManifest from '@services/ssr-manifest';
@@ -114,6 +117,11 @@ class Build {
   protected hasPreviewModeExitListener = false;
 
   protected diagnosticCodes = new Set<string>();
+
+  /**
+   * Codings written next to the client files by this build
+   */
+  protected precompressed: TPrecompressedEncoding[] = [];
 
   /**
    * @constructor
@@ -252,6 +260,7 @@ class Build {
       indexFile: path.posix.join('client', indexFile),
       serverFile: `server/${path.parse(serverFile).name}.js`,
       ...(managedServer ? { managedServer } : {}),
+      ...(this.precompressed.length ? { precompressed: this.precompressed } : {}),
     };
     const directory = path.join(this.buildDir, 'server');
 
@@ -259,6 +268,53 @@ class Build {
     fs.writeFileSync(
       path.join(directory, 'ssr-boost.json'),
       `${JSON.stringify(config, null, 2)}\n`,
+    );
+  }
+
+  /**
+   * Plugin compress option as precompress options; undefined when compression is off.
+   */
+  protected getPrecompressOptions(): IPrecompressOptions | undefined {
+    const { compress } = this.pluginConfig;
+
+    if (!compress) {
+      return;
+    }
+
+    return compress === true ? {} : compress;
+  }
+
+  /**
+   * Write .br and .gz files next to the client files. An SSR build keeps its HTML shell as it
+   * is: the server renders documents from it and never sends the file itself.
+   */
+  protected async precompressClient({
+    algorithms,
+    threshold,
+    include,
+  }: IResolvedPrecompressOptions): Promise<void> {
+    const { indexFile = 'index.html' } = this.pluginConfig;
+    const isSPA = createFocusOnly(this.params.focusOnly).isOnlyClient();
+    const { files, bytes, written } = await precompress(path.join(this.buildDir, 'client'), {
+      algorithms,
+      threshold,
+      include: [...include],
+      exclude: isSPA ? [] : [indexFile],
+    });
+    const summary = Object.entries(written)
+      .filter(([, result]) => result.files > 0)
+      .map(
+        ([encoding, result]) =>
+          `${encoding}: ${result.files} files, ${(result.bytes / 1024).toFixed(1)} kB`,
+      )
+      .join('; ');
+
+    this.precompressed = algorithms;
+
+    console.info(
+      chalk.blue(
+        `\nPrecompressed ${files} client files (${(bytes / 1024).toFixed(1)} kB), new variants: ${summary || 'none'}.`,
+      ),
     );
   }
 
@@ -423,10 +479,17 @@ class Build {
    */
   public async build(): Promise<void> {
     await this.makeConfig();
+
+    const compressOptions = this.getPrecompressOptions();
+    // Check the options before anything is cleared or built, so a typo fails in seconds and
+    // leaves the previous build in place; the build compresses with this snapshot.
+    const compressPlan = compressOptions && resolvePrecompressOptions(compressOptions);
+
     // this is required step - build with different env may cause problems
     await viteResetCache();
     this.clearBuildFolder();
     this.diagnosticCodes.clear();
+    this.precompressed = [];
 
     const {
       clientOptions,
@@ -508,6 +571,10 @@ class Build {
 
     if (isUnlockRobots) {
       this.unlockRobots();
+    }
+
+    if (compressPlan && focus.isClient()) {
+      await this.precompressClient(compressPlan);
     }
 
     createDevMarker(this.isProd, this.viteConfig);

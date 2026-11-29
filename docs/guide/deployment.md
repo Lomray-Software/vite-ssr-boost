@@ -114,11 +114,15 @@ On React versions that expose `renderToReadableStream`, the Node renderer uses t
 Web stream directly. React 18 retains the pipeable renderer and its bounded Node-to-Web bridge.
 Both paths preserve cancellation, shell hooks and downstream demand.
 
-The managed node server compresses rendered HTML with the Node adapter (gzip or deflate) and
-leaves static files uncompressed. The managed Express server keeps gzip enabled for HTML. The response writer flushes compression
-after each HTML chunk, before waiting for transport capacity. This delivers the shell while
-Suspense data is pending and preserves backpressure for later chunks. Buffered responses remain
-compressible. The Fetch core queues the prepared document header once React's shell is ready;
+The managed node server compresses rendered HTML with the Node adapter (Brotli, gzip or deflate)
+and serves client files from the `.br` and `.gz` files written by the plugin's
+[`compress`](/api/plugin#compress) option; without that option they go out uncompressed. The
+managed Express server keeps gzip enabled for HTML, and its response writer flushes that
+compression after each HTML chunk, before waiting for transport capacity. The node server's
+encoder flushes once per event-loop turn instead: everything React wrote in that turn is decodable
+before the loop moves on, without splitting a burst of small chunks into tiny blocks. Both deliver
+the shell while Suspense data is pending and preserve backpressure for later chunks. Buffered
+responses remain compressible. The Fetch core queues the prepared document header once React's shell is ready;
 it does not read later React chunks until the consumer requests them.
 
 Compression's default threshold is 1 KB, but a response without a known length is treated as

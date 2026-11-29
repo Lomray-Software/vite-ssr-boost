@@ -7,7 +7,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  createBrotliDecompress,
+  gunzipSync,
+} from 'node:zlib';
 import React from 'react';
 import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -489,7 +494,7 @@ describe('createProductionServer', () => {
     expect(handler).toHaveBeenCalledOnce();
   });
 
-  it('compresses documents only, leaving files to their own policy', async () => {
+  it('compresses documents and leaves files without recorded variants as they are', async () => {
     const { url } = await start({ compression: true });
     const headers = { 'Accept-Encoding': 'gzip' };
     const document = await request(`${url}/`, { headers });
@@ -580,6 +585,153 @@ describe('createProductionServer', () => {
       expect(response.body.toString()).toContain('<p>Home</p>');
     });
     expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('sends br to a client that prefers it and to one that accepts only br', async () => {
+    const { url } = await start({ compression: true });
+    const preferred = await request(`${url}/`, { headers: { 'Accept-Encoding': 'gzip, br' } });
+    const only = await request(`${url}/`, { headers: { 'Accept-Encoding': 'br' } });
+
+    [preferred, only].forEach((response) => {
+      expect(response.headers['content-encoding']).toBe('br');
+      expect(response.headers.vary).toContain('Accept-Encoding');
+      expect(brotliDecompressSync(response.body).toString()).toContain('<p>Home</p>');
+    });
+  });
+
+  it('answers HEAD with the headers of the compressed GET and no body', async () => {
+    const { url } = await start({ compression: true });
+    const headers = { 'Accept-Encoding': 'br' };
+    const head = await request(`${url}/`, { headers, method: 'HEAD' });
+    const get = await request(`${url}/`, { headers });
+
+    expect(head.status).toBe(200);
+    expect(head.headers['content-encoding']).toBe(get.headers['content-encoding']);
+    expect(head.headers['content-encoding']).toBe('br');
+    expect(head.headers['content-length']).toBeUndefined();
+    expect(head.headers.vary).toContain('Accept-Encoding');
+    expect(head.body.length).toBe(0);
+  });
+
+  it('answers HEAD in SPA mode with the headers of the compressed GET', async () => {
+    await rm(join(buildDir, 'server'), { recursive: true });
+    const { url } = await start({ isSPA: true, compression: true });
+    const headers = { 'Accept-Encoding': 'gzip' };
+    const head = await request(`${url}/deep/route`, { headers, method: 'HEAD' });
+    const get = await request(`${url}/deep/route`, { headers });
+
+    expect(get.headers['content-encoding']).toBe('gzip');
+    expect(head.headers['content-encoding']).toBe('gzip');
+    expect(head.headers['content-length']).toBeUndefined();
+    expect(head.body.length).toBe(0);
+  });
+
+  it('leaves event streams uncompressed so each event reaches the client at once', async () => {
+    const { url } = await start({
+      compression: true,
+      loadEntry: handlerModule(() =>
+        Promise.resolve(
+          new Response('data: tick\n\n', { headers: { 'Content-Type': 'text/event-stream' } }),
+        ),
+      ),
+    });
+    const response = await request(`${url}/events`, { headers: { 'Accept-Encoding': 'br' } });
+
+    expect(response.headers['content-encoding']).toBeUndefined();
+    expect(response.body.toString()).toBe('data: tick\n\n');
+  });
+
+  it('flushes each compressed chunk and finishes it through the drain', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const { app, url } = await start({
+      compression: true,
+      loadEntry: handlerModule(() =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start: (value) => {
+                controller = value;
+                value.enqueue(new TextEncoder().encode('start;'));
+              },
+            }),
+            { headers: { 'Content-Type': 'text/html' } },
+          ),
+        ),
+      ),
+    });
+    let encoding: string | undefined;
+    const chunks: string[] = [];
+    let onFirst!: () => void;
+    const first = new Promise<void>((resolve) => {
+      onFirst = resolve;
+    });
+    const streamed = new Promise<string>((resolve, reject) => {
+      http
+        .get(`${url}/stream`, { headers: { 'Accept-Encoding': 'br' } }, (res) => {
+          const decoder = createBrotliDecompress();
+
+          encoding = res.headers['content-encoding'];
+          decoder.setEncoding('utf8');
+          decoder.on('data', (chunk: string) => {
+            chunks.push(chunk);
+            onFirst();
+          });
+          decoder.on('end', () => resolve(chunks.join('')));
+          decoder.on('error', reject);
+          res.pipe(decoder);
+        })
+        .on('error', reject);
+    });
+
+    // The renderer's first chunk decodes on the client while the stream is still open.
+    await first;
+    expect(chunks.join('')).toBe('start;');
+
+    const closed = app.close();
+
+    controller.enqueue(new TextEncoder().encode('end'));
+    controller.close();
+
+    expect(await streamed).toBe('start;end');
+    expect(encoding).toBe('br');
+    await closed;
+  });
+
+  it('serves the variants the build recorded in ssr-boost.json', async () => {
+    const script = `export const value = 1;\n`.repeat(64);
+    const variant = brotliCompressSync(script);
+
+    await writeFile(join(buildDir, `client${ASSET}`), script);
+    await writeFile(join(buildDir, `client${ASSET}.br`), variant);
+    await writeFile(
+      join(buildDir, 'server/ssr-boost.json'),
+      JSON.stringify({
+        version: 1,
+        root: '..',
+        base: '/',
+        mode: 'production',
+        publicDir: 'client',
+        indexFile: 'client/index.html',
+        serverFile: 'server/server.js',
+        precompressed: ['br', 'gzip'],
+      }),
+    );
+    const { url } = await start();
+    const coded = await request(`${url}${ASSET}`, { headers: { 'Accept-Encoding': 'gzip, br' } });
+    const plain = await request(`${url}${ASSET}`, { headers: { 'Accept-Encoding': 'gzip' } });
+    const { url: disabled } = await start({ static: { precompressed: [] } });
+    const ignored = await request(`${disabled}${ASSET}`, { headers: { 'Accept-Encoding': 'br' } });
+
+    expect(coded.headers['content-encoding']).toBe('br');
+    expect(coded.headers['content-type']).toMatch(/^text\/javascript/);
+    expect(coded.headers['content-length']).toBe(String(variant.length));
+    expect(coded.headers.vary).toContain('Accept-Encoding');
+    expect(coded.body.equals(variant)).toBe(true);
+    expect(plain.headers['content-encoding']).toBeUndefined();
+    expect(plain.headers.vary).toContain('Accept-Encoding');
+    expect(plain.body.toString()).toBe(script);
+    expect(ignored.headers['content-encoding']).toBeUndefined();
+    expect(ignored.body.toString()).toBe(script);
   });
 
   it('streams first bytes before the body ends and cancels on client disconnect', async () => {

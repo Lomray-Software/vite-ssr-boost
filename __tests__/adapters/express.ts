@@ -165,4 +165,12 @@ describe('Express adapter', () => {
     expect(response.statusCode).toBe(503);
     expect(response.body).toContain('Provide the adapter getBody option');
   });
+
+  it.each([
+    [{ brotliQuality: 12 }, /Invalid compression brotliQuality: 12/],
+    [{ gzipLevel: 1.5 }, /Invalid compression gzipLevel: 1.5/],
+    [{ threshold: -1 }, /Invalid compression threshold: -1/],
+  ])('rejects compression %j when created', (compression, message) => {
+    expect(() => adapterExpress(async () => new Response(''), { compression })).toThrow(message);
+  });
 });

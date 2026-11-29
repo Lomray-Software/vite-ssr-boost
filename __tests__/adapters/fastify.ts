@@ -145,4 +145,12 @@ describe('Fastify adapter', () => {
       await custom.close();
     }
   });
+
+  it.each([
+    [{ brotliQuality: 12 }, /Invalid compression brotliQuality: 12/],
+    [{ gzipLevel: 1.5 }, /Invalid compression gzipLevel: 1.5/],
+    [{ threshold: -1 }, /Invalid compression threshold: -1/],
+  ])('rejects compression %j when created', (compression, message) => {
+    expect(() => adapterFastify(async () => new Response(''), { compression })).toThrow(message);
+  });
 });

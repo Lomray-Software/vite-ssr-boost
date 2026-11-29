@@ -6,10 +6,11 @@ import type { ServerOptions as HttpsServerOptions } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { TCompression } from '@adapters/compression';
 import adapterNode from '@adapters/node';
 import type { ICreateHandlerOptions, IHtmlShell } from '@core/handler';
 import type { TSsrHandler } from '@core/types';
+import type { TPrecompressedEncoding } from '@helpers/precompressed-encodings';
+import type { TNodeCompression } from '@node/compress-response';
 import createLifecycle, { resolveHealthPaths } from '@node/lifecycle';
 import type { ILifecycle, ILifecycleOptions, TLifecycleServer } from '@node/lifecycle';
 import renderToStream from '@node/render-to-stream';
@@ -97,8 +98,8 @@ interface IProductionApp {
 }
 
 interface ICreateProductionServerOptions extends IPrepareProductionOptions, ILifecycleOptions {
-  /** Compress rendered documents; static files and CDN-owned compression are left alone. */
-  compression?: TCompression;
+  /** Compress rendered documents with br or gzip; client files use the build's variants. */
+  compression?: TNodeCompression;
   /** Serve HTTPS with these TLS options. */
   https?: HttpsServerOptions;
   logger?: IErrorLogger;
@@ -119,20 +120,25 @@ const DEFAULT_PATHS: Omit<IProductionPaths, 'root'> = {
 };
 
 /**
- * Resolve build paths from ssr-boost.json, falling back to the conventional layout.
- * An explicit build directory is used alone and must exist.
+ * Resolve build paths and the codings the build wrote from ssr-boost.json, falling back to the
+ * conventional layout. An explicit build directory is used alone and must exist.
  */
-const resolvePaths = (buildDir?: string): IProductionPaths => {
+const resolveBuild = (
+  buildDir?: string,
+): { paths: IProductionPaths; precompressed?: TPrecompressedEncoding[] } => {
   const config = loadProductionConfig(buildDir, true);
   const root = config?.root ?? path.resolve(findBuildDir(buildDir, true) ?? DEFAULT_BUILD_DIRS[0]);
   const paths = config ?? DEFAULT_PATHS;
 
   return {
-    root,
-    base: paths.base,
-    publicDir: path.join(root, paths.publicDir),
-    indexFile: path.join(root, paths.indexFile),
-    serverFile: path.join(root, paths.serverFile),
+    paths: {
+      root,
+      base: paths.base,
+      publicDir: path.join(root, paths.publicDir),
+      indexFile: path.join(root, paths.indexFile),
+      serverFile: path.join(root, paths.serverFile),
+    },
+    precompressed: config?.precompressed,
   };
 };
 
@@ -197,7 +203,7 @@ const prepareProduction = async ({
   hasAccessIndexHtml,
   loadEntry = importEntry,
 }: IPrepareProductionOptions = {}): Promise<IProductionApp> => {
-  const paths = resolvePaths(buildDir);
+  const { paths, precompressed } = resolveBuild(buildDir);
   let handler: TSsrHandler;
 
   if (isSPA) {
@@ -221,6 +227,7 @@ const prepareProduction = async ({
     staticMiddleware = serveStatic({
       ...options,
       immutableFiles: options.immutableFiles ?? loadFingerprintedFiles(paths.root),
+      precompressed: options.precompressed ?? precompressed,
       root: paths.publicDir,
       basename: new URL(paths.base, 'http://localhost').pathname,
       isSPA,

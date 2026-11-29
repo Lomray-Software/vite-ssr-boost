@@ -318,9 +318,10 @@ Node and Fastify feature-detect `writeEarlyHints`. Unsupported runtimes safely i
 
 Compression is an adapter concern and never runs in the core. The managed Express server keeps its
 existing `compression` middleware. The managed node server uses the Node adapter's compression for
-rendered documents in production (gzip or deflate, no Brotli, no npm `compression`), leaves static
-files uncompressed and compresses nothing in development. The new Node, Express, Fastify, and edge
-adapters can opt into streaming compression:
+rendered documents in production (Brotli, gzip or deflate, no npm `compression`), serves the
+`.br` and `.gz` files the plugin's [`compress`](/api/plugin#compress) option wrote for client
+files, and compresses nothing in development. The new Node, Express, Fastify, and edge adapters
+can opt into streaming compression:
 
 ```ts
 http.createServer(adapterNode(handler, { compression: true }));
@@ -332,11 +333,26 @@ export default {
 };
 ```
 
-The adapters negotiate `gzip` or `deflate`, preserve separate cookies, and skip partial, already
-encoded, and `no-transform` responses. Each response has one owner: a response that already carries
+The Node, Express and Fastify adapters negotiate `br`, `gzip` or `deflate`, with `br` winning at
+equal `q`, and take `brotliQuality` and `gzipLevel`; the edge adapter negotiates `gzip` or
+`deflate`. All of them preserve separate cookies, leave event streams, types that do not shrink
+(images, fonts, archives) and bodies below a known 1 KB `Content-Length` unencoded, and skip
+partial, already encoded, and `no-transform` responses. Before 8.8.0 the edge adapter also encoded
+images and small bodies; pass `compression: { threshold: 0 }` to encode small bodies again.
+Options are checked when the adapter is created, so an unsupported `format` (such as `br` on edge)
+or an invalid level or threshold throws at startup. Each response has one owner: a response that already carries
 `Content-Encoding`, for example from a CDN or an earlier layer, is passed through, and `Vary:
-Accept-Encoding` is kept on every negotiated response. Node transports flush compressed HTML incrementally, so
-the browser receives the shell before Suspense finishes. Edge compression uses `CompressionStream`,
+Accept-Encoding` is kept on every negotiated response, `HEAD` and 304 included. A negotiated
+encoding weakens a strong `ETag`, also on a small body that stays unencoded, so a `GET`, its `HEAD`
+and its 304 share one validator. `HEAD` and 304 carry the headers of the encoded `GET` (and `HEAD`
+its `Content-Encoding`) without a body. Node transports
+flush compressed HTML once per event-loop turn, so the browser receives the shell before Suspense
+finishes.
+
+`handleRequest(handler, request, res, options)` from `@lomray/vite-ssr-boost/adapters/node` takes
+either adapter options, whose compression is checked on every call, or a step built once with
+`createNodeCompression(compression)` from `@lomray/vite-ssr-boost/node/compress-response`, which
+custom transports should prefer. Edge compression uses `CompressionStream`,
 whose buffering depends on the runtime; leave it off when the hosting platform handles compression.
 
 ## Cookies

@@ -3,7 +3,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { gunzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import adapterNode from '@adapters/node';
+import adapterNode, { handleRequest } from '@adapters/node';
+import { createNodeCompression } from '@node/compress-response';
 
 describe('Node adapter', () => {
   let port: number;
@@ -174,5 +175,57 @@ describe('Node adapter', () => {
 
     expect(result.encoding).toBe('gzip');
     expect(gunzipSync(result.body).toString()).toContain('/compressed');
+  });
+
+  it.each([
+    [{ brotliQuality: 12 }, /Invalid compression brotliQuality: 12/],
+    [{ gzipLevel: 1.5 }, /Invalid compression gzipLevel: 1.5/],
+    [{ threshold: -1 }, /Invalid compression threshold: -1/],
+  ])('rejects compression %j when created', (compression, message) => {
+    expect(() => adapterNode(async () => new Response(''), { compression })).toThrow(message);
+  });
+
+  it('accepts adapter options or a prebuilt compressor in handleRequest', async () => {
+    const render = async (): Promise<Response> => new Response('x'.repeat(2048));
+    const compress = vi.fn(createNodeCompression(true));
+    const serve = (options: Parameters<typeof handleRequest>[3]): Promise<string | undefined> =>
+      new Promise((resolve, reject) => {
+        const local = http
+          .createServer((req, res) => {
+            void handleRequest(
+              render,
+              new Request(`http://127.0.0.1${req.url}`, {
+                headers: { 'Accept-Encoding': req.headers['accept-encoding']! },
+              }),
+              res,
+              options,
+            ).catch(reject);
+          })
+          .listen(0, '127.0.0.1', () => {
+            http
+              .get(
+                {
+                  headers: { 'Accept-Encoding': 'br' },
+                  host: '127.0.0.1',
+                  path: '/',
+                  port: (local.address() as AddressInfo).port,
+                },
+                (res) => {
+                  res.resume();
+                  res.on('end', () => {
+                    local.close();
+                    resolve(res.headers['content-encoding']);
+                  });
+                },
+              )
+              .on('error', reject);
+          });
+      });
+
+    await expect(serve({ compression: true })).resolves.toBe('br');
+    await expect(serve(compress)).resolves.toBe('br');
+    expect(compress).toHaveBeenCalledOnce();
+    await expect(serve({})).resolves.toBeUndefined();
+    await expect(serve(undefined)).resolves.toBeUndefined();
   });
 });
