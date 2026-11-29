@@ -98,6 +98,15 @@ finishes when `close()` drains the server. A client that disconnects cancels the
 defaults favour latency for streamed HTML; raise `brotliQuality` when documents are large and CPU
 is spare.
 
+Since 8.8.1 the encoder's output is piped straight into the socket with Node backpressure instead
+of being read back through a web stream, so a slow client pauses the encoder and, through it, the
+renderer. A body that a later layer rewrapped (for example with `pipeThrough`) is still written
+through the web reader. Brotli uses a 512 KiB window (`BROTLI_PARAM_LGWIN` 19) instead of the
+4 MiB default: documents up to 512 KiB compress to the same bytes, larger ones lose about 1%, and
+each encoder holds far less native memory, which under concurrent load avoids the full garbage
+collections the 4 MiB window forced. A Brotli encoder still holds more memory than a gzip one, so
+with many concurrent streamed documents `format: 'gzip'` keeps the lowest peak memory.
+
 The options are checked when the server or adapter is created: an unsupported `format`, a negative
 or non-finite `threshold`, a `brotliQuality` outside the integers 0-11 or a `gzipLevel` outside
 0-9 throws a `TypeError` at startup instead of serving identity.

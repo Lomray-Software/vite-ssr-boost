@@ -1,7 +1,19 @@
+import type { Readable } from 'node:stream';
 import { getHeaderEntries, getSetCookieHeaders } from '@core/headers';
 import type { TServerResponse } from '@node/http';
+import { takeNodeBody } from '@node/node-body';
 
 const SET_COOKIE = 'Set-Cookie';
+
+/**
+ * Error for an encoded body that stopped before its end.
+ */
+const closedEarly = (): Error => new Error('Response body closed before it ended.');
+
+/**
+ * Listener that keeps a settled stream's late error from crashing the process.
+ */
+const ignore = (): void => undefined;
 
 /**
  * Write Fetch status and headers while preserving existing transport cookies.
@@ -68,6 +80,117 @@ const waitForDrain = (res: TServerResponse): Promise<void> =>
   });
 
 /**
+ * Pipe a body the kit encoded with a Node stream straight into the response, with backpressure.
+ * A response closed before the end destroys the encoder, which cancels the rendering source; an
+ * encoder that fails, even before the pipe started, fails the response.
+ */
+const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
+  new Promise((resolve) => {
+    let isDone = false;
+
+    /**
+     * Settle once: release every listener, then end, fail or abandon the response.
+     */
+    const finish = (outcome: 'end' | 'gone' | Error): void => {
+      if (isDone) {
+        return;
+      }
+
+      isDone = true;
+      source.off('data', onData);
+      source.off('end', onEnd);
+      source.off('close', onSourceClose);
+      source.off('error', onError);
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      res.off('error', onError);
+      // A late failure of either side must not become an uncaught exception.
+      source.on('error', ignore);
+      res.on('error', ignore);
+
+      try {
+        if (outcome === 'end') {
+          if (!res.destroyed && !res.writableEnded) {
+            res.end();
+          }
+        } else {
+          source.destroy();
+
+          if (outcome !== 'gone' && !res.destroyed) {
+            res.destroy(outcome);
+          }
+        }
+      } finally {
+        resolve();
+      }
+    };
+
+    /**
+     * Write one encoded chunk and pause the encoder while the transport is full.
+     */
+    const onData = (chunk: Buffer): void => {
+      if (res.destroyed || res.writableEnded) {
+        finish('gone');
+
+        return;
+      }
+
+      try {
+        if (!res.write(chunk)) {
+          source.pause();
+        }
+      } catch (error) {
+        finish(error as Error);
+      }
+    };
+
+    /**
+     * Resume the encoder once the transport has capacity.
+     */
+    const onDrain = (): void => {
+      source.resume();
+    };
+
+    const onEnd = (): void => finish('end');
+
+    /**
+     * An encoder that closes without ending failed: the response must not look complete.
+     */
+    const onSourceClose = (): void => {
+      if (!source.readableEnded) {
+        finish(source.errored ?? closedEarly());
+      }
+    };
+
+    const onError = (error: Error): void => finish(error);
+
+    /**
+     * The client went away: drop the encoder, so the renderer is cancelled.
+     */
+    const onClose = (): void => finish('gone');
+
+    if (source.destroyed) {
+      finish(source.errored ?? closedEarly());
+
+      return;
+    }
+
+    if (res.destroyed || res.writableEnded) {
+      finish('gone');
+
+      return;
+    }
+
+    source.on('data', onData);
+    source.once('end', onEnd);
+    source.once('close', onSourceClose);
+    source.once('error', onError);
+    res.on('drain', onDrain);
+    res.once('close', onClose);
+    res.once('error', onError);
+  });
+
+/**
  * Write the Fetch body with backpressure and cancel unread data on disconnect.
  */
 const writeFetchResponse = async (res: TServerResponse, response: Response): Promise<void> => {
@@ -84,6 +207,14 @@ const writeFetchResponse = async (res: TServerResponse, response: Response): Pro
   if (!response.body || res.req?.method === 'HEAD' || [204, 205, 304].includes(res.statusCode)) {
     await response.body?.cancel();
     res.end();
+
+    return;
+  }
+
+  const source = takeNodeBody(response.body);
+
+  if (source) {
+    await writeNodeBody(res, source);
 
     return;
   }

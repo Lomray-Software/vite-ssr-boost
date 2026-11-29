@@ -1,9 +1,10 @@
-import { Readable, Writable } from 'node:stream';
+import { finished } from 'node:stream';
 import type { Transform } from 'node:stream';
 import { constants, createBrotliCompress, createDeflate, createGzip } from 'node:zlib';
 import type { Zlib } from 'node:zlib';
 import { compressWith, resolveCompression } from '@adapters/compression';
 import type { ICompressionOptions, TCompress, TEncoding } from '@adapters/compression';
+import { bindNodeBody } from '@node/node-body';
 
 export interface INodeCompressionOptions extends ICompressionOptions<TEncoding> {
   /** Brotli quality for streamed documents (0-11). Default: 4. */
@@ -15,6 +16,8 @@ export interface INodeCompressionOptions extends ICompressionOptions<TEncoding> 
 export type TNodeCompression = boolean | INodeCompressionOptions;
 
 const NODE_FORMATS: readonly TEncoding[] = ['br', 'gzip', 'deflate'];
+
+const BROTLI_WINDOW_BITS = 19;
 
 interface IEncoder {
   stream: Transform;
@@ -35,6 +38,9 @@ const createEncoder = (
         params: {
           [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
           [constants.BROTLI_PARAM_QUALITY]: brotliQuality,
+          // A 512 KiB window (default 4 MiB) costs no compression ratio on documents up to that size
+          // and keeps the native encoder small enough not to force full GCs under load.
+          [constants.BROTLI_PARAM_LGWIN]: BROTLI_WINDOW_BITS,
         },
       }),
       flushKind: constants.BROTLI_OPERATION_FLUSH,
@@ -47,19 +53,51 @@ const createEncoder = (
 };
 
 /**
- * Expose a zlib stream as a web stream pair with byte-sized backpressure.
- * Chunks written in one event-loop turn share one flush: everything the renderer has written is
- * decodable before the loop moves on, and a synchronous burst is not split into tiny blocks.
+ * Error for a zlib stream that closed before the body was fully written.
  */
-const toFlushingPair = ({
-  stream,
-  flushKind,
-}: IEncoder): ReadableWritablePair<Uint8Array, BufferSource> => {
-  const writer = (Writable.toWeb(stream) as WritableStream<BufferSource>).getWriter();
+const closedEarly = (): Error => new Error('Compression stream closed before the body ended.');
+
+/**
+ * Why a zlib stream stopped early: its own error, or a premature close.
+ */
+const failureOf = (stream: Transform): Error => stream.errored ?? closedEarly();
+
+/**
+ * Bytes of a body chunk as a Uint8Array view zlib accepts. Strings are encoded as UTF-8, as the
+ * Node transport writes them; anything else fails the body instead of encoding nothing.
+ */
+const toBytes = (chunk: unknown): Uint8Array => {
+  if (chunk instanceof Uint8Array) {
+    return chunk;
+  }
+
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+
+  if (chunk instanceof ArrayBuffer) {
+    return new Uint8Array(chunk);
+  }
+
+  if (typeof chunk === 'string') {
+    return Buffer.from(chunk);
+  }
+
+  throw new TypeError('Response body chunks must be bytes or strings.');
+};
+
+/**
+ * Feed a zlib stream from the Web body and flush once per event-loop turn.
+ * Chunks written in one turn share one flush: everything the renderer has written is decodable
+ * before the loop moves on, and a synchronous burst is not split into tiny blocks. A write
+ * resolves as soon as zlib accepts the chunk, or on drain when its buffer is full.
+ */
+const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSource> => {
   let isScheduled = false;
 
   /**
-   * Emit everything written so far as a complete block.
+   * Emit everything written so far as a complete block, unless the body already ended: end()
+   * finishes the stream, which flushes anyway.
    */
   const flush = (): void => {
     isScheduled = false;
@@ -69,36 +107,155 @@ const toFlushingPair = ({
     }
   };
 
-  return {
-    readable: Readable.toWeb(stream, {
-      strategy: {
-        highWaterMark: stream.readableHighWaterMark,
-        size: (chunk: Uint8Array) => chunk.byteLength,
-      },
-    }) as ReadableStream<Uint8Array>,
-    writable: new WritableStream<BufferSource>({
-      /**
-       * A destroyed zlib stream (the client went away) errors the writable side, so the pipe
-       * cancels the rendering source instead of leaving it suspended.
-       */
-      start: (controller) => {
-        writer.closed.catch((error: unknown) => controller.error(error));
-      },
-      /**
-       * Hand the chunk to zlib and schedule one flush for this turn.
-       */
-      write: async (chunk) => {
-        await writer.write(chunk);
-
-        if (!isScheduled) {
-          isScheduled = true;
-          setImmediate(flush);
+  return new WritableStream<BufferSource>({
+    /**
+     * A zlib stream destroyed before it finished (the client went away) errors the writable
+     * side, so the pipe cancels the rendering source instead of leaving it suspended.
+     */
+    start: (controller) => {
+      stream.once('close', () => {
+        if (!stream.writableFinished) {
+          controller.error(failureOf(stream));
         }
-      },
-      close: () => writer.close(),
-      abort: (reason) => writer.abort(reason),
-    }),
+      });
+    },
+    write: (chunk) => {
+      if (stream.destroyed) {
+        throw failureOf(stream);
+      }
+
+      if (!isScheduled) {
+        isScheduled = true;
+        setImmediate(flush);
+      }
+
+      if (stream.write(toBytes(chunk))) {
+        return;
+      }
+
+      return new Promise<void>((resolve, reject) => {
+        /**
+         * Settle the pending write once zlib has room again or is gone.
+         */
+        const settle = (error?: Error): void => {
+          stream.off('drain', onDrain);
+          stream.off('close', onClose);
+
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        };
+        const onDrain = (): void => settle();
+        const onClose = (): void => settle(failureOf(stream));
+
+        stream.once('drain', onDrain);
+        stream.once('close', onClose);
+      });
+    },
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        const cleanup = finished(stream, { readable: false }, (error) => {
+          cleanup();
+
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+
+        stream.end();
+      }),
+    abort: (reason: unknown) => {
+      stream.destroy(reason instanceof Error ? reason : closedEarly());
+    },
+  });
+};
+
+/**
+ * Expose zlib output as a Web body. The body is lazy: zlib output is read only once the body is
+ * read. Until then a Node transport may claim the zlib stream itself with takeNodeBody(), which
+ * locks the Web body for good; a body that was read or cancelled is never handed over.
+ */
+const toReadable = (stream: Transform): ReadableStream<Uint8Array> => {
+  let isTouched = false;
+  let isSettled = false;
+
+  /**
+   * Read zlib one chunk per pull. The stream pauses before the chunk is enqueued, so a read that
+   * is still pending pulls again and resumes it.
+   */
+  const attach = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+    stream.on('data', (chunk: Buffer) => {
+      if (isSettled) {
+        return;
+      }
+
+      stream.pause();
+      // zlib output is a view into the encoder's own buffer: the reader gets a copy.
+      controller.enqueue(new Uint8Array(chunk));
+    });
+    finished(stream, { writable: false }, (error) => {
+      if (isSettled) {
+        return;
+      }
+
+      isSettled = true;
+
+      if (error) {
+        controller.error(error);
+      } else {
+        controller.close();
+      }
+    });
   };
+
+  const readable = new ReadableStream<Uint8Array>(
+    {
+      pull: (controller) => {
+        if (!isTouched) {
+          isTouched = true;
+          attach(controller);
+        }
+
+        stream.resume();
+      },
+      cancel: () => {
+        isTouched = true;
+        isSettled = true;
+        stream.destroy();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  bindNodeBody(readable, () => {
+    if (isTouched) {
+      return undefined;
+    }
+
+    isTouched = true;
+    readable.getReader();
+
+    return stream;
+  });
+
+  return readable;
+};
+
+/**
+ * Expose a zlib stream as a Web stream pair whose readable side Node transports can bypass.
+ */
+const toFlushingPair = (encoder: IEncoder): ReadableWritablePair<Uint8Array, BufferSource> => {
+  /**
+   * Errors reach the Web sides through write, close and finished(); this listener only keeps an
+   * unread stream's error from becoming an uncaught exception.
+   */
+  encoder.stream.on('error', () => undefined);
+
+  return { readable: toReadable(encoder.stream), writable: toWritable(encoder) };
 };
 
 /**

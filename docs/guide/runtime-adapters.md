@@ -347,7 +347,9 @@ encoding weakens a strong `ETag`, also on a small body that stays unencoded, so 
 and its 304 share one validator. `HEAD` and 304 carry the headers of the encoded `GET` (and `HEAD`
 its `Content-Encoding`) without a body. Node transports
 flush compressed HTML once per event-loop turn, so the browser receives the shell before Suspense
-finishes.
+finishes, and pipe the encoder straight into the socket with Node backpressure; Brotli uses a
+512 KiB window, which keeps documents up to that size byte-identical to the default window at a
+fraction of its memory (see [compression](/api/node-production)).
 
 `handleRequest(handler, request, res, options)` from `@lomray/vite-ssr-boost/adapters/node` takes
 either adapter options, whose compression is checked on every call, or a step built once with
