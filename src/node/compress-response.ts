@@ -1,5 +1,6 @@
 import { finished } from 'node:stream';
 import type { Transform } from 'node:stream';
+import { types } from 'node:util';
 import { constants, createBrotliCompress, createDeflate, createGzip } from 'node:zlib';
 import type { Zlib } from 'node:zlib';
 import { compressWith, resolveCompression } from '@adapters/compression';
@@ -55,7 +56,8 @@ const createEncoder = (
 /**
  * Error for a zlib stream that closed before the body was fully written.
  */
-const closedEarly = (): Error => new Error('Compression stream closed before the body ended.');
+const closedEarly = (options?: ErrorOptions): Error =>
+  new Error('Compression stream closed before the body ended.', options);
 
 /**
  * Why a zlib stream stopped early: its own error, or a premature close.
@@ -75,7 +77,8 @@ const toBytes = (chunk: unknown): Uint8Array => {
     return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
   }
 
-  if (chunk instanceof ArrayBuffer) {
+  // Unlike instanceof, this also accepts buffers from another realm (vm, worker messages).
+  if (types.isAnyArrayBuffer(chunk)) {
     return new Uint8Array(chunk);
   }
 
@@ -90,9 +93,11 @@ const toBytes = (chunk: unknown): Uint8Array => {
  * Feed a zlib stream from the Web body and flush once per event-loop turn.
  * Chunks written in one turn share one flush: everything the renderer has written is decodable
  * before the loop moves on, and a synchronous burst is not split into tiny blocks. A write
- * resolves as soon as zlib accepts the chunk, or on drain when its buffer is full.
+ * resolves as soon as zlib accepts the chunk, or on drain when its buffer is full. A rejected
+ * write does not abort the sink, so a chunk that cannot be written destroys zlib itself: the
+ * readable side, or the Node transport piping it, fails instead of waiting for the end.
  */
-const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSource> => {
+const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSource | string> => {
   let isScheduled = false;
 
   /**
@@ -107,7 +112,7 @@ const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSourc
     }
   };
 
-  return new WritableStream<BufferSource>({
+  return new WritableStream<BufferSource | string>({
     /**
      * A zlib stream destroyed before it finished (the client went away) errors the writable
      * side, so the pipe cancels the rendering source instead of leaving it suspended.
@@ -124,12 +129,22 @@ const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSourc
         throw failureOf(stream);
       }
 
+      let hasRoom: boolean;
+
+      try {
+        hasRoom = stream.write(toBytes(chunk));
+      } catch (error) {
+        stream.destroy(error as Error);
+
+        throw error;
+      }
+
       if (!isScheduled) {
         isScheduled = true;
         setImmediate(flush);
       }
 
-      if (stream.write(toBytes(chunk))) {
+      if (hasRoom) {
         return;
       }
 
@@ -169,7 +184,7 @@ const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSourc
         stream.end();
       }),
     abort: (reason: unknown) => {
-      stream.destroy(reason instanceof Error ? reason : closedEarly());
+      stream.destroy(reason instanceof Error ? reason : closedEarly({ cause: reason }));
     },
   });
 };
@@ -228,6 +243,7 @@ const toReadable = (stream: Transform): ReadableStream<Uint8Array> => {
         stream.destroy();
       },
     },
+    // No pull runs before the first read, so an unread body stays untouched and claimable.
     { highWaterMark: 0 },
   );
 
@@ -248,7 +264,9 @@ const toReadable = (stream: Transform): ReadableStream<Uint8Array> => {
 /**
  * Expose a zlib stream as a Web stream pair whose readable side Node transports can bypass.
  */
-const toFlushingPair = (encoder: IEncoder): ReadableWritablePair<Uint8Array, BufferSource> => {
+const toFlushingPair = (
+  encoder: IEncoder,
+): ReadableWritablePair<Uint8Array, BufferSource | string> => {
   /**
    * Errors reach the Web sides through write, close and finished(); this listener only keeps an
    * unread stream's error from becoming an uncaught exception.

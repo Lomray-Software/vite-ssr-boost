@@ -104,9 +104,8 @@ const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
       res.off('drain', onDrain);
       res.off('close', onClose);
       res.off('error', onError);
-      // A late failure of either side must not become an uncaught exception.
+      // A late failure of the encoder must not become an uncaught exception.
       source.on('error', ignore);
-      res.on('error', ignore);
 
       try {
         if (outcome === 'end') {
@@ -114,11 +113,18 @@ const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
             res.end();
           }
         } else {
-          source.destroy();
+          // Nor a late failure of a response this pipe abandoned or failed.
+          res.on('error', ignore);
+          // The encoder carries the cause to the renderer it cancels.
+          source.destroy(outcome === 'gone' ? undefined : outcome);
 
           if (outcome !== 'gone' && !res.destroyed) {
             res.destroy(outcome);
           }
+        }
+      } catch (error) {
+        if (!res.destroyed) {
+          res.destroy(error as Error);
         }
       } finally {
         resolve();

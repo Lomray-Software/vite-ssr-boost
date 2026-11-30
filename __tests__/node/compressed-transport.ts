@@ -4,7 +4,13 @@ import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PassThrough, Transform } from 'node:stream';
-import { brotliDecompressSync, createBrotliDecompress, gunzipSync } from 'node:zlib';
+import { runInNewContext } from 'node:vm';
+import {
+  brotliDecompressSync,
+  createBrotliDecompress,
+  gunzipSync,
+  inflateSync,
+} from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import compressResponse from '@node/compress-response';
 import { bindNodeBody, takeNodeBody } from '@node/node-body';
@@ -85,8 +91,11 @@ const compress = (encoding: string, response: Response): Response =>
 /**
  * Decode a whole compressed body.
  */
-const decode = (encoding: string, chunks: Uint8Array[]): string =>
-  (encoding === 'br' ? brotliDecompressSync : gunzipSync)(Buffer.concat(chunks)).toString();
+const decode = (encoding: string, chunks: Uint8Array[]): string => {
+  const decompress = { br: brotliDecompressSync, deflate: inflateSync }[encoding] ?? gunzipSync;
+
+  return decompress(Buffer.concat(chunks)).toString();
+};
 
 /**
  * Collect a Node stream until it ends.
@@ -301,7 +310,7 @@ describe('Compressed bodies on the Node transport', () => {
     expect(takeNodeBody(bound)).toBeUndefined();
   });
 
-  it.each(['br', 'gzip'])(
+  it.each(['br', 'gzip', 'deflate'])(
     'hands the %s encoder of a compressed body over and locks the Web body',
     async (encoding) => {
       const compressed = compress(encoding, new Response('<html>direct</html>', { headers: html }));
@@ -310,6 +319,8 @@ describe('Compressed bodies on the Node transport', () => {
 
       expect(compressed.headers.get('Content-Encoding')).toBe(encoding);
       expect(stream).toBeInstanceOf(Transform);
+      // The Web side never started reading: every encoded byte is still the claimer's.
+      expect(stream!.listenerCount('data')).toBe(0);
       expect(body.locked).toBe(true);
       expect(() => compressed.clone()).toThrow(TypeError);
       await expect(body.cancel()).rejects.toThrow(TypeError);
@@ -527,5 +538,172 @@ describe('Compressed bodies on the Node transport', () => {
     stream.destroy(failure);
 
     await expect.poll(() => reason).toBe(failure);
+  });
+
+  it('cancels the rendering source with the socket error that failed the pipe', async () => {
+    const failure = new Error('socket reset');
+    let reason: unknown;
+    const res = createFullResponse();
+    const compressed = compress(
+      'br',
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('<html>shell'));
+          },
+          cancel(cause) {
+            reason = cause;
+          },
+        }),
+        { headers: html },
+      ),
+    );
+    const pending = writeFetchResponse(res as never, compressed);
+
+    await vi.waitFor(() => expect(res.write).toHaveBeenCalledOnce());
+    res.emit('error', failure);
+    await pending;
+
+    await expect.poll(() => reason).toBe(failure);
+    expect(res.destroy).toHaveBeenCalledWith(failure);
+    expect(res.end).not.toHaveBeenCalled();
+  });
+
+  it('fails a piped response and cancels the renderer on a chunk that is not bytes', async () => {
+    let reason: unknown;
+    const res = createFullResponse({ isFullOnFirstWrite: false });
+    const compressed = compress(
+      'br',
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(42 as never);
+          },
+          cancel(cause) {
+            reason = cause;
+          },
+        }),
+        { headers: html },
+      ),
+    );
+
+    await writeFetchResponse(res as never, compressed);
+
+    expect(res.destroy).toHaveBeenCalledWith(expect.any(TypeError));
+    expect(res.end).not.toHaveBeenCalled();
+    await expect.poll(() => reason).toBeInstanceOf(TypeError);
+  });
+
+  it('fails a Web read of a body whose chunk is not bytes', async () => {
+    const compressed = compress(
+      'gzip',
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(42 as never);
+          },
+        }),
+        { headers: html },
+      ),
+    );
+    const reader = compressed.body!.getReader();
+
+    await expect(reader.read()).rejects.toThrow(TypeError);
+  });
+
+  it('encodes an ArrayBuffer chunk from another realm', async () => {
+    const buffer = runInNewContext(
+      'Uint8Array.from("<html>realm</html>", (char) => char.charCodeAt(0)).buffer',
+    ) as ArrayBuffer;
+    const compressed = compress(
+      'br',
+      new Response(
+        new ReadableStream<ArrayBuffer>({
+          start(controller) {
+            controller.enqueue(buffer);
+            controller.close();
+          },
+        }),
+        { headers: html },
+      ),
+    );
+
+    expect(buffer instanceof ArrayBuffer).toBe(false);
+    expect(decode('br', await collect(takeNodeBody(compressed.body!)!))).toBe('<html>realm</html>');
+  });
+
+  it('fails the response and drops the encoder when a socket write throws', async () => {
+    const failure = new Error('write failed');
+    const source = new PassThrough();
+    const body = new ReadableStream<Uint8Array>();
+    const res = createFullResponse();
+
+    res.write.mockImplementation(() => {
+      throw failure;
+    });
+    bindNodeBody(body, () => source);
+
+    const pending = writeFetchResponse(res as never, new Response(body));
+
+    source.write('one');
+    await pending;
+
+    expect(source.destroyed).toBe(true);
+    expect(res.destroy).toHaveBeenCalledWith(failure);
+    expect(res.end).not.toHaveBeenCalled();
+  });
+
+  it('drops the encoder and leaves the response alone when the client closes during drain', async () => {
+    const source = new PassThrough();
+    const body = new ReadableStream<Uint8Array>();
+    const res = createFullResponse();
+
+    bindNodeBody(body, () => source);
+
+    const pending = writeFetchResponse(res as never, new Response(body));
+
+    source.write('one');
+    await vi.waitFor(() => expect(source.isPaused()).toBe(true));
+    res.emit('close');
+    await pending;
+
+    expect(source.destroyed).toBe(true);
+    expect(res.end).not.toHaveBeenCalled();
+    expect(res.destroy).not.toHaveBeenCalled();
+  });
+
+  it('releases every response listener once the body ended', async () => {
+    const source = new PassThrough();
+    const body = new ReadableStream<Uint8Array>();
+    const res = createFullResponse({ isFullOnFirstWrite: false });
+
+    bindNodeBody(body, () => source);
+
+    const pending = writeFetchResponse(res as never, new Response(body));
+
+    source.end('done');
+    await pending;
+
+    expect(res.end).toHaveBeenCalledOnce();
+    expect(['close', 'drain', 'error'].map((event) => res.listenerCount(event))).toEqual([0, 0, 0]);
+  });
+
+  it('destroys the response when ending it throws', async () => {
+    const failure = new Error('end failed');
+    const source = new PassThrough();
+    const body = new ReadableStream<Uint8Array>();
+    const res = createFullResponse({ isFullOnFirstWrite: false });
+
+    res.end.mockImplementation(() => {
+      throw failure;
+    });
+    bindNodeBody(body, () => source);
+
+    const pending = writeFetchResponse(res as never, new Response(body));
+
+    source.end('done');
+    await pending;
+
+    expect(res.destroy).toHaveBeenCalledWith(failure);
   });
 });

@@ -348,8 +348,10 @@ and its 304 share one validator. `HEAD` and 304 carry the headers of the encoded
 its `Content-Encoding`) without a body. Node transports
 flush compressed HTML once per event-loop turn, so the browser receives the shell before Suspense
 finishes, and pipe the encoder straight into the socket with Node backpressure; Brotli uses a
-512 KiB window, which keeps documents up to that size byte-identical to the default window at a
-fraction of its memory (see [compression](/api/node-production)).
+512 KiB window, which keeps documents up to that size within a few bytes of the default window
+at a fraction of its memory (see [compression](/api/node-production)). A body the Node transport
+pipes this way is locked once it is claimed, so wrap or cancel a compressed body before it is
+written, not after.
 
 `handleRequest(handler, request, res, options)` from `@lomray/vite-ssr-boost/adapters/node` takes
 either adapter options, whose compression is checked on every call, or a step built once with
