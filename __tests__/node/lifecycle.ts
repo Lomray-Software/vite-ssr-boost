@@ -523,6 +523,58 @@ describe('createLifecycle', () => {
     expect(Date.now() - startedAt).toBeLessThan(5000);
   });
 
+  it('keeps one socket close listener for a long keep-alive pipeline', async () => {
+    const total = 25;
+    const held: http.ServerResponse[] = [];
+    const listenerCounts: number[] = [];
+    const emitWarning = vi.spyOn(process, 'emitWarning');
+    const { server, lifecycle } = await listen((req, res) => {
+      listenerCounts.push(req.socket.listenerCount('close'));
+      held.push(res);
+
+      // Every response stays open until the whole pipeline arrived, as behind a slow render.
+      if (held.length === total) {
+        held.forEach((response, index) => response.end(`r${index}`));
+      }
+    });
+    const client = net.connect((server.address() as AddressInfo).port, '127.0.0.1');
+    const answered = new Promise<string>((resolve, reject) => {
+      let answer = '';
+
+      client.setEncoding('utf8');
+      client.on('data', (chunk: string) => {
+        answer += chunk;
+
+        if (answer.endsWith(`r${total - 1}`)) {
+          resolve(answer);
+        }
+      });
+      client.on('error', reject);
+      // Fail at once rather than at the test timeout when the server drops the pipeline.
+      client.once('close', () => reject(new Error(`pipeline closed early after: ${answer}`)));
+    });
+
+    client.write('GET /page HTTP/1.1\r\nHost: test\r\n\r\n'.repeat(total));
+
+    const answer = await answered;
+
+    expect(answer.split('HTTP/1.1 200 OK').length - 1).toBe(total);
+    expect(listenerCounts).toHaveLength(total);
+    expect(new Set(listenerCounts).size).toBe(1);
+    // Node emits the warning synchronously on the listener that crosses the limit.
+    expect(
+      emitWarning.mock.calls.filter(([warning]) =>
+        String(warning instanceof Error ? warning.name : warning).includes('MaxListenersExceeded'),
+      ),
+    ).toEqual([]);
+
+    // The drain still closes the idle keep-alive socket the pipeline left.
+    const clientClosed = new Promise((resolve) => client.once('close', resolve));
+
+    await lifecycle.close();
+    await clientClosed;
+  });
+
   it('resolves close for a server that never listened', async () => {
     const onClose = vi.fn();
     const lifecycle = createLifecycle(http.createServer(), { onClose });

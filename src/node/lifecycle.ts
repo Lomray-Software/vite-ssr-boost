@@ -306,6 +306,8 @@ const createLifecycle = (server: TLifecycleServer, options: ILifecycleOptions = 
   const pendingResponses = new Set<ServerResponse>();
   const upgradedSockets = new Set<Duplex>();
   const sockets = new Set<Socket>();
+  // Releases of the responses each socket still carries, run by one 'close' listener per socket.
+  const socketReleases = new WeakMap<Duplex, Set<() => void>>();
   const deadlines = new Set<IDeadline>();
 
   applyTimeouts(server, options);
@@ -423,6 +425,29 @@ const createLifecycle = (server: TLifecycleServer, options: ILifecycleOptions = 
   });
 
   /**
+   * Releases a socket's close runs, kept behind one 'close' listener per socket however many
+   * pipelined responses it carries, so a long pipeline never grows the socket's listener list.
+   */
+  const getSocketReleases = (socket: Duplex): Set<() => void> => {
+    const known = socketReleases.get(socket);
+
+    if (known) {
+      return known;
+    }
+
+    const releases = new Set<() => void>();
+
+    socketReleases.set(socket, releases);
+    socket.once('close', () => {
+      socketReleases.delete(socket);
+      // Each release drops itself from the set.
+      releases.forEach((release) => release());
+    });
+
+    return releases;
+  };
+
+  /**
    * Count a response until it closes and close its keep-alive socket once the drain started and
    * the response flushed. Prepended so the header is set before an application listener writes
    * the response.
@@ -446,6 +471,9 @@ const createLifecycle = (server: TLifecycleServer, options: ILifecycleOptions = 
       }
     });
     let isReleased = false;
+    // A pipelined response queued behind an unfinished one emits neither finish nor close when
+    // the client drops the connection, so its socket's close releases it.
+    const releases = getSocketReleases(req.socket);
 
     const release = (): void => {
       if (isReleased) {
@@ -455,7 +483,7 @@ const createLifecycle = (server: TLifecycleServer, options: ILifecycleOptions = 
       isReleased = true;
       activeResponses -= 1;
       pendingResponses.delete(res);
-      req.socket.off('close', release);
+      releases.delete(release);
 
       // Tunnels outlive the readiness grace; a stopped server drops them after its last response.
       if (isStopped && activeResponses === 0) {
@@ -464,9 +492,7 @@ const createLifecycle = (server: TLifecycleServer, options: ILifecycleOptions = 
     };
 
     res.once('close', release);
-    // A pipelined response queued behind an unfinished one emits neither finish nor close when
-    // the client drops the connection, so its socket's close releases it.
-    req.socket.once('close', release);
+    releases.add(release);
   };
 
   server.prependListener('request', trackResponse);
