@@ -87,6 +87,7 @@ const waitForDrain = (res: TServerResponse): Promise<void> =>
 const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
   new Promise((resolve) => {
     let isDone = false;
+    let isClosed = false;
 
     /**
      * Settle once: release every listener, then end, fail or abandon the response.
@@ -104,8 +105,14 @@ const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
       res.off('drain', onDrain);
       res.off('close', onClose);
       res.off('error', onError);
-      // A late failure of the encoder must not become an uncaught exception.
+      // A late failure of the encoder must not become an uncaught exception, nor one of the
+      // response while it is still ending, failing or closing.
       source.on('error', ignore);
+
+      if (!isClosed) {
+        res.on('error', ignore);
+        res.once('close', releaseResponse);
+      }
 
       try {
         if (outcome === 'end') {
@@ -113,8 +120,6 @@ const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
             res.end();
           }
         } else {
-          // Nor a late failure of a response this pipe abandoned or failed.
-          res.on('error', ignore);
           // The encoder carries the cause to the renderer it cancels.
           source.destroy(outcome === 'gone' ? undefined : outcome);
 
@@ -173,7 +178,17 @@ const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
     /**
      * The client went away: drop the encoder, so the renderer is cancelled.
      */
-    const onClose = (): void => finish('gone');
+    const onClose = (): void => {
+      isClosed = true;
+      finish('gone');
+    };
+
+    /**
+     * A closed response emits no more errors: drop the guard finish() left on it.
+     */
+    const releaseResponse = (): void => {
+      res.off('error', ignore);
+    };
 
     if (source.destroyed) {
       finish(source.errored ?? closedEarly());

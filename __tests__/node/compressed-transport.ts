@@ -92,7 +92,11 @@ const compress = (encoding: string, response: Response): Response =>
  * Decode a whole compressed body.
  */
 const decode = (encoding: string, chunks: Uint8Array[]): string => {
-  const decompress = { br: brotliDecompressSync, deflate: inflateSync }[encoding] ?? gunzipSync;
+  const decoders: Record<string, (input: Buffer) => Buffer> = {
+    br: brotliDecompressSync,
+    deflate: inflateSync,
+  };
+  const decompress = decoders[encoding] ?? gunzipSync;
 
   return decompress(Buffer.concat(chunks)).toString();
 };
@@ -315,6 +319,10 @@ describe('Compressed bodies on the Node transport', () => {
     async (encoding) => {
       const compressed = compress(encoding, new Response('<html>direct</html>', { headers: html }));
       const body = compressed.body!;
+
+      // A later layer may claim the body turns after it was made: nothing may have read it since.
+      await new Promise((resolve) => setImmediate(resolve));
+
       const stream = takeNodeBody(body);
 
       expect(compressed.headers.get('Content-Encoding')).toBe(encoding);
@@ -594,6 +602,38 @@ describe('Compressed bodies on the Node transport', () => {
     await expect.poll(() => reason).toBeInstanceOf(TypeError);
   });
 
+  it('fails a piped response that already sent its shell on a later chunk that is not bytes', async () => {
+    let reason: unknown;
+    const res = createFullResponse({ isFullOnFirstWrite: false });
+    const compressed = compress(
+      'br',
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('<html><body>shell'));
+          },
+          async pull(controller) {
+            await vi.waitFor(() => expect(res.write).toHaveBeenCalled());
+            controller.enqueue(42 as never);
+          },
+          cancel(cause) {
+            reason = cause;
+          },
+        }),
+        { headers: html },
+      ),
+    );
+
+    await writeFetchResponse(res as never, compressed);
+    // A flush scheduled for the shell runs after the failure and must stay silent.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(res.chunks.length).toBeGreaterThan(0);
+    expect(res.destroy).toHaveBeenCalledWith(expect.any(TypeError));
+    expect(res.end).not.toHaveBeenCalled();
+    await expect.poll(() => reason).toBeInstanceOf(TypeError);
+  });
+
   it('fails a Web read of a body whose chunk is not bytes', async () => {
     const compressed = compress(
       'gzip',
@@ -670,9 +710,10 @@ describe('Compressed bodies on the Node transport', () => {
     expect(source.destroyed).toBe(true);
     expect(res.end).not.toHaveBeenCalled();
     expect(res.destroy).not.toHaveBeenCalled();
+    expect(['close', 'drain', 'error'].map((event) => res.listenerCount(event))).toEqual([0, 0, 0]);
   });
 
-  it('releases every response listener once the body ended', async () => {
+  it('guards the response until it closed, then releases every listener', async () => {
     const source = new PassThrough();
     const body = new ReadableStream<Uint8Array>();
     const res = createFullResponse({ isFullOnFirstWrite: false });
@@ -685,6 +726,12 @@ describe('Compressed bodies on the Node transport', () => {
     await pending;
 
     expect(res.end).toHaveBeenCalledOnce();
+    // Ending is not finishing: a failure of the final write still has a listener.
+    expect(() => res.emit('error', new Error('final write failed'))).not.toThrow();
+
+    res.emit('finish');
+    res.emit('close');
+
     expect(['close', 'drain', 'error'].map((event) => res.listenerCount(event))).toEqual([0, 0, 0]);
   });
 
@@ -697,13 +744,24 @@ describe('Compressed bodies on the Node transport', () => {
     res.end.mockImplementation(() => {
       throw failure;
     });
+    // Like a Node response, a destroyed one reports its error asynchronously, then closes.
+    res.destroy.mockImplementation(function destroy(this: typeof res, error?: Error) {
+      this.destroyed = true;
+      process.nextTick(() => {
+        this.emit('error', error);
+        this.emit('close');
+      });
+    });
     bindNodeBody(body, () => source);
 
     const pending = writeFetchResponse(res as never, new Response(body));
+    const closed = new Promise((resolve) => res.once('close', resolve));
 
     source.end('done');
     await pending;
+    await closed;
 
     expect(res.destroy).toHaveBeenCalledWith(failure);
+    expect(res.listenerCount('error')).toBe(0);
   });
 });

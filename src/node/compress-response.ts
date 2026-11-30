@@ -184,7 +184,11 @@ const toWritable = ({ stream, flushKind }: IEncoder): WritableStream<BufferSourc
         stream.end();
       }),
     abort: (reason: unknown) => {
-      stream.destroy(reason instanceof Error ? reason : closedEarly({ cause: reason }));
+      stream.destroy(
+        reason instanceof Error
+          ? reason
+          : closedEarly(reason === undefined ? undefined : { cause: reason }),
+      );
     },
   });
 };
