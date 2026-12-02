@@ -14,7 +14,7 @@ on:
       node-version:
         required: false
         type: string
-        default: 22.23.2
+        default: 26.13.1
       npm-cache:
         required: false
         type: string

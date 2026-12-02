@@ -6,7 +6,7 @@ on:
     types: [opened, synchronize, reopened]
 
 env:
-  NODE_VERSION: 22.23.2
+  NODE_VERSION: 26.13.1
   ENABLE_CACHE: yes
 
 jobs:

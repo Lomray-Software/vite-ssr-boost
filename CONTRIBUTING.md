@@ -7,8 +7,9 @@
 
 > These requirements are only needed for developing the source code.
 
-- Node.js 22.23.2, pinned in `.nvmrc` and CI. Development tools require a newer Node
-  version than the published package, which supports Node 22.12+.
+- Node.js 26.13.1, pinned in `.nvmrc` and CI. Development and release tools require a newer
+  Node version than the published package, which supports Node 22.12+; the compatibility
+  workflow runs the test suite on Node 22.23.2.
 - [npm](https://www.npmjs.com/).
 
 ## Basics
