@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import semver from 'semver';
+import packedArchive from './helpers/packed-archive.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 
@@ -128,7 +129,7 @@ export default async function testInit() {
   };
   try {
     run('npm', ['run', 'build'], repository);
-    const packed = JSON.parse(run('npm', ['pack', path.join(repository, 'lib'), '--ignore-scripts', '--json', '--pack-destination', root], repository))[0].filename;
+    const packed = packedArchive(run('npm', ['pack', path.join(repository, 'lib'), '--ignore-scripts', '--json', '--pack-destination', root], repository));
     copyFixture(root, 'stock-react-ts');
     // Start with the vendored create-vite React TS counter, then add Data-mode routes.
     let main = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');
