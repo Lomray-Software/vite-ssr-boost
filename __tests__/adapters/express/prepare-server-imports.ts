@@ -38,9 +38,13 @@ describe('PrepareServer imports', () => {
   });
 
   it('keeps the HTML parser out of a production start and loads it for dev', async () => {
-    vi.spyOn(fs, 'readFileSync').mockReturnValue(
-      '<script src="/client.ts" async></script><!--ssr-outlet--><footer />' as never,
-    );
+    const { readFileSync } = fs;
+
+    // Answer only the index file: Node 26 loads external modules through the same fs.readFileSync.
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, options) =>
+      file === '/root/index.html'
+        ? '<script src="/client.ts" async></script><!--ssr-outlet--><footer />'
+        : readFileSync(file, options)) as typeof fs.readFileSync);
 
     const { default: PrepareServer } = await import('@adapters/express/prepare-server');
     const [prodHeader] = await PrepareServer.init(createConfig(true) as never).loadHtml({

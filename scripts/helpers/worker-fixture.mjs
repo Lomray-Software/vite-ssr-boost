@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Miniflare } from 'miniflare';
+import packedArchive from './packed-archive.mjs';
 
 export const createWorkerFixture = async ({ keep = false } = {}) => {
   const root = resolve(import.meta.dirname, '../..');
@@ -32,8 +33,7 @@ export const createWorkerFixture = async ({ keep = false } = {}) => {
       ['pack', join(root, 'lib'), '--ignore-scripts', '--json', '--pack-destination', directory],
       { cwd: root, env, encoding: 'utf8' },
     );
-    const [archive] = JSON.parse(packed);
-    const packages = [join(directory, archive.filename)];
+    const packages = [join(directory, packedArchive(packed))];
     for (const name of [
       'vite',
       'react',

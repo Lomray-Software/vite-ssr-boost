@@ -53,6 +53,23 @@ const rootMinimatch = {
   },
 };
 
+const bundledTar = {
+  tar: {
+    name: 'tar',
+    severity: 'high',
+    via: [
+      {
+        source: 2,
+        name: 'tar',
+        url: 'https://github.com/advisories/GHSA-25mm-r35j-6hgm',
+        severity: 'high',
+        range: '>=7.5.22 <8.0.0',
+      },
+    ],
+    nodes: ['node_modules/npm/node_modules/tar'],
+  },
+};
+
 const firstError = (input) => evaluate(input).errors[0] ?? '';
 
 describe('audit gate', () => {
@@ -72,6 +89,48 @@ describe('audit gate', () => {
 
     assert.equal(result.errors.length, 1);
     assert.match(result.errors[0], /node_modules\/minimatch/);
+  });
+
+  it('passes a high severity advisory that sits only in the npm bundle', () => {
+    const result = evaluate(run(1, report(bundledTar, counts({ high: 1, total: 1 }))));
+
+    assert.deepEqual(result.errors, []);
+    assert.ok(result.notes.some((line) => line.startsWith('allowed: GHSA-25mm-r35j-6hgm tar')));
+  });
+
+  it('fails a bundled advisory id on a package it was not allowed for', () => {
+    const wrongPackage = {
+      glob: {
+        ...bundledTar.tar,
+        name: 'glob',
+        via: [{ ...bundledTar.tar.via[0], name: 'glob' }],
+        nodes: ['node_modules/npm/node_modules/glob'],
+      },
+    };
+
+    assert.match(
+      firstError(run(1, report(wrongPackage, counts({ high: 1, total: 1 })))),
+      /GHSA-25mm-r35j-6hgm \(node_modules\/npm\/node_modules\/glob\)/,
+    );
+  });
+
+  it('fails the bundled tar advisory once tar sits outside the npm bundle', () => {
+    const rootTar = { tar: { ...bundledTar.tar, nodes: ['node_modules/tar'] } };
+
+    assert.match(
+      firstError(run(1, report(rootTar, counts({ high: 1, total: 1 })))),
+      /\(node_modules\/tar\)/,
+    );
+  });
+
+  it('fails the bundled tar advisory when one copy sits outside the npm bundle', () => {
+    const mixedTar = {
+      tar: { ...bundledTar.tar, nodes: ['node_modules/npm/node_modules/tar', 'node_modules/tar'] },
+    };
+    const message = firstError(run(1, report(mixedTar, counts({ high: 1, total: 1 }))));
+
+    assert.match(message, /\(node_modules\/tar\)/);
+    assert.doesNotMatch(message, /node_modules\/npm\/node_modules\/tar/);
   });
 
   it('fails exit status 1 with an empty report', () => {

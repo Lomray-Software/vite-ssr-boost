@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import semver from 'semver';
+import packedArchive from './helpers/packed-archive.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 
@@ -37,11 +38,20 @@ const stop = async (child) => {
   try { await closed; } finally { clearTimeout(timeout); }
 };
 
-/** Fail before packing/building when this runtime cannot run the installed dependency tree. */
-export function assertNodeEngines(root = repository, version = process.versions.node) {
+/** Release-only packages: CI runs them on the release Node, the end-to-end proof never loads them. */
+export const isReleaseTooling = (name) => name === 'semantic-release' || name.startsWith('@semantic-release/');
+
+/**
+ * Fail before packing/building when this runtime cannot run the installed dependency tree.
+ * @param {string} [root]
+ * @param {string} [version]
+ * @param {{ skip?: (name: string) => boolean }} [options] - skip(name) leaves a package and its own node_modules out.
+ */
+export function assertNodeEngines(root = repository, version = process.versions.node, { skip = () => false } = {}) {
   const failures = [];
   const visited = new Set();
-  const inspect = (directory) => {
+  const inspect = (directory, name) => {
+    if (name && skip(name)) return;
     const location = fs.realpathSync(directory);
     if (visited.has(location)) return;
     visited.add(location);
@@ -59,8 +69,8 @@ export function assertNodeEngines(root = repository, version = process.versions.
       const dependency = path.join(modules, name);
       if (!fs.statSync(dependency).isDirectory()) continue;
       if (name.startsWith('@')) {
-        for (const scoped of fs.readdirSync(dependency)) inspect(path.join(dependency, scoped));
-      } else inspect(dependency);
+        for (const scoped of fs.readdirSync(dependency)) inspect(path.join(dependency, scoped), `${name}/${scoped}`);
+      } else inspect(dependency, name);
     }
   };
   inspect(root);
@@ -69,7 +79,7 @@ export function assertNodeEngines(root = repository, version = process.versions.
 
 /** Exercise published CLI entrypoints, actual Vite builds, and HTTP output. */
 export default async function testInit() {
-  assertNodeEngines();
+  assertNodeEngines(repository, process.versions.node, { skip: isReleaseTooling });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ssr-boost-init-e2e-'));
   const env = { ...process.env, HUSKY: '0', npm_config_ignore_scripts: 'true' };
   delete env.NO_COLOR;
@@ -128,7 +138,7 @@ export default async function testInit() {
   };
   try {
     run('npm', ['run', 'build'], repository);
-    const packed = JSON.parse(run('npm', ['pack', path.join(repository, 'lib'), '--ignore-scripts', '--json', '--pack-destination', root], repository))[0].filename;
+    const packed = packedArchive(run('npm', ['pack', path.join(repository, 'lib'), '--ignore-scripts', '--json', '--pack-destination', root], repository));
     copyFixture(root, 'stock-react-ts');
     // Start with the vendored create-vite React TS counter, then add Data-mode routes.
     let main = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');

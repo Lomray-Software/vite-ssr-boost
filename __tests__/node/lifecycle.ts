@@ -93,6 +93,20 @@ const upgrade = (server: http.Server): Promise<Socket> =>
   });
 
 /**
+ * Send a request the server never answers, so a native close() stays pending until the client
+ * goes away. A bare connection would not do: on Node 26, close() also drops one that never sent
+ * a request.
+ */
+const holdRequest = (server: http.Server): Promise<Socket> =>
+  new Promise((resolve, reject) => {
+    const socket = net.connect((server.address() as AddressInfo).port, '127.0.0.1');
+
+    socket.once('error', reject);
+    server.once('request', () => resolve(socket));
+    socket.write('GET /held HTTP/1.1\r\nHost: test\r\n\r\n');
+  });
+
+/**
  * Request a large body over a raw keep-alive socket and stop reading once the headers arrive,
  * so most of the response stays buffered on the server until the client resumes.
  */
@@ -1591,17 +1605,9 @@ describe('createLifecycle', () => {
     servers.push(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
 
-    const client = net.connect((server.address() as AddressInfo).port);
+    const client = await holdRequest(server);
 
-    await new Promise((resolve) => client.once('connect', resolve));
-    await vi.waitFor(
-      () =>
-        new Promise<void>((resolve, reject) =>
-          server.getConnections((_error, count) => (count === 1 ? resolve() : reject())),
-        ),
-    );
-
-    // The open connection keeps this close() pending past the lifecycle's creation.
+    // The unanswered request keeps this close() pending past the lifecycle's creation.
     const closed = new Promise((resolve) => server.close(resolve));
     const lifecycle = createLifecycle(server);
 
@@ -1634,15 +1640,7 @@ describe('createLifecycle', () => {
     servers.push(server);
     await new Promise<void>((resolve) => server.listen(0, resolve));
 
-    const client = net.connect((server.address() as AddressInfo).port);
-
-    await new Promise((resolve) => client.once('connect', resolve));
-    await vi.waitFor(
-      () =>
-        new Promise<void>((resolve, reject) =>
-          server.getConnections((_error, count) => (count === 1 ? resolve() : reject())),
-        ),
-    );
+    const client = await holdRequest(server);
 
     const closed = new Promise((resolve) => server.close(resolve));
     const lifecycle = createLifecycle(server);
