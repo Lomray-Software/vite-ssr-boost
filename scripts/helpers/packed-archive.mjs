@@ -8,7 +8,11 @@ const packedArchive = (output) => {
   const result = JSON.parse(output);
   const entries = Array.isArray(result) ? result : Object.values(result ?? {});
 
-  if (entries.length !== 1 || typeof entries[0]?.filename !== 'string') {
+  if (
+    entries.length !== 1 ||
+    typeof entries[0]?.filename !== 'string' ||
+    entries[0].filename === ''
+  ) {
     throw new Error(`Expected one packed archive from npm pack --json, got: ${output}`);
   }
 

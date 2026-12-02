@@ -123,6 +123,16 @@ describe('audit gate', () => {
     );
   });
 
+  it('fails the bundled tar advisory when one copy sits outside the npm bundle', () => {
+    const mixedTar = {
+      tar: { ...bundledTar.tar, nodes: ['node_modules/npm/node_modules/tar', 'node_modules/tar'] },
+    };
+    const message = firstError(run(1, report(mixedTar, counts({ high: 1, total: 1 }))));
+
+    assert.match(message, /\(node_modules\/tar\)/);
+    assert.doesNotMatch(message, /node_modules\/npm\/node_modules\/tar/);
+  });
+
   it('fails exit status 1 with an empty report', () => {
     assert.deepEqual(evaluate(run(1, report())).errors, [
       'npm audit exited with status 1 but reported no findings',

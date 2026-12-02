@@ -27,6 +27,7 @@ describe('packed archive name', () => {
     ['an empty object', {}],
     ['two archives', [entry, entry]],
     ['an entry without a file name', [{ name: 'pkg' }]],
+    ['an empty file name', { pkg: { ...entry, filename: '' } }],
     ['null', null],
   ])('rejects %s', (_, output) => {
     expect(() => packedArchive(JSON.stringify(output))).toThrow('Expected one packed archive');
