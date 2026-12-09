@@ -1,9 +1,9 @@
-import { rmSync } from 'node:fs';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import path from 'node:path';
 import typescript from '@rollup/plugin-typescript';
 import terser from '@rollup/plugin-terser';
 import peerDepsExternal from 'rollup-plugin-peer-deps-external';
 import { folderInput } from 'rollup-plugin-folder-input';
-import copy from 'rollup-plugin-copy';
 import { preserveShebangs } from 'rollup-plugin-preserve-shebangs';
 import { replaceTscAliasPaths } from 'tsc-alias';
 
@@ -59,24 +59,38 @@ export default {
     typescript({ tsconfig: './tsconfig.build.json', filterRoot: '.' }),
     preserveShebangs(),
     terser(),
-    copy({
-      targets: [
-        {
-          src: 'package.json',
-          dest,
-          transform(contents) {
-            const metadata = JSON.parse(contents.toString());
-            // Published consumers and directory packing do not need checkout Git hooks.
-            delete metadata.scripts.prepare;
-            return `${JSON.stringify(metadata, null, 2)}\n`;
-          },
-        },
-        { src: 'README.md', dest: dest },
-        { src: 'SECURITY.md', dest: dest },
-        { src: 'LICENSE', dest: dest },
-        { src: 'workflow', dest: dest },
-      ]
-    }),
+    {
+      name: 'copy-package-files',
+      generateBundle() {
+        const metadata = JSON.parse(readFileSync('package.json', 'utf8'));
+
+        // Published consumers and directory packing do not need checkout Git hooks.
+        delete metadata.scripts.prepare;
+
+        this.emitFile({
+          type: 'asset',
+          fileName: 'package.json',
+          source: `${JSON.stringify(metadata, null, 2)}\n`,
+        });
+
+        const files = [
+          'README.md',
+          'SECURITY.md',
+          'LICENSE',
+          ...readdirSync('workflow', { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => path.join(entry.parentPath, entry.name)),
+        ];
+
+        for (const fileName of files) {
+          this.emitFile({
+            type: 'asset',
+            fileName: fileName.split(path.sep).join('/'),
+            source: readFileSync(fileName),
+          });
+        }
+      },
+    },
     {
       name: 'resolve-declaration-imports',
       async writeBundle() {
