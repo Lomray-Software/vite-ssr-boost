@@ -17,7 +17,7 @@ const bundled = (name, ids, reason) => ids.map((id) => ({ id, name, path: npmBun
 export const allowed = [
   ...bundled(
     'glob',
-    ['GHSA-3g3m-2fjr-6pw4', 'GHSA-qxr8-q827-836c'],
+    ['GHSA-3g3m-2fjr-6pw4', 'GHSA-qxr8-q827-836c', 'GHSA-c6wh-w8c3-cv3g'],
     'glob 13 bundled in npm 11/12, release tooling only',
   ),
   ...bundled(
@@ -46,6 +46,11 @@ export const allowed = [
       'GHSA-7c32-79xj-j3jp',
       'GHSA-72fp-85cc-g945',
       'GHSA-ph3c-p786-j4rp',
+      'GHSA-xm6h-2993-3ch9',
+      'GHSA-9hmx-4f52-v64x',
+      'GHSA-9239-v992-p74f',
+      'GHSA-5qxq-cgm8-6j7r',
+      'GHSA-343g-5v7x-x325',
     ],
     'tar 7 bundled in npm 11/12, no npm release on tar 8 yet, release tooling only',
   ),
