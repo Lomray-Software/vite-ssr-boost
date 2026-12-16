@@ -88,15 +88,23 @@ a client that accepts only `br` gets it too. `q=0` refuses an encoding, and so d
 its highest `q`. An encoding is chosen only when the client rates it at least as high as identity:
 `identity, gzip;q=0.5` stays plain, while `gzip;q=0.5` alone gets gzip, because an unlisted
 identity ranks with the lowest `q` the client gave. A client that accepts no offered encoding gets
-identity; the server never answers 406. Event streams (`text/event-stream`) and types that do not shrink, such as
-images, fonts and archives, are sent as they are; a response without `Content-Type` is compressed.
-A body whose `Content-Length` is below `threshold` stays unencoded, and a streamed document, which
-has no length, is always encoded. Everything the renderer writes is flushed through the encoder
-before the event loop moves on (`BROTLI_OPERATION_FLUSH`, `Z_SYNC_FLUSH`, once per turn rather than
-once per chunk), so the browser decodes the shell before Suspense resolves, and the response still
-finishes when `close()` drains the server. A client that disconnects cancels the renderer. The
-defaults favour latency for streamed HTML; raise `brotliQuality` when documents are large and CPU
-is spare.
+identity, unless it refuses identity too (`identity;q=0`, or `*;q=0` without an `identity` entry).
+Then a `GET` or `HEAD` answered `2xx` gets `406 Not Acceptable`: a `GET` with a short
+plain-text body that names the encodings on offer, a `HEAD` with its headers only. Empty and
+bodiless answers are no exception: they get an empty encoded body or `406`, so a `GET` and its
+`HEAD` always agree. A `304` keeps its status, because its headers cannot show whether the `GET` it
+stands for would be encoded, passed through or refused; the client keeps using the copy it holds.
+Other methods, redirects, error pages, the responses passed through below and static files served by
+`prepareProduction` keep their status. An encoded answer drops `Content-Digest` and `Repr-Digest`,
+which describe the original bytes. Event streams (`text/event-stream`) and types that do not shrink,
+such as images, fonts and archives, are sent as they are; a response without `Content-Type` is
+compressed. A body whose `Content-Length` is below `threshold` stays unencoded unless the client
+refuses identity, and a streamed document, which has no length, is always encoded. Everything the
+renderer writes is flushed through the encoder before the event loop moves on
+(`BROTLI_OPERATION_FLUSH`, `Z_SYNC_FLUSH`, once per turn rather than once per chunk), so the browser
+decodes the shell before Suspense resolves, and the response still finishes when `close()` drains
+the server. A client that disconnects cancels the renderer. The defaults favour latency for streamed
+HTML; raise `brotliQuality` when documents are large and CPU is spare.
 
 Since 8.8.1 the encoder's output is piped straight into the socket with Node backpressure instead
 of being read back through a web stream, so a slow client pauses the encoder and, through it, the

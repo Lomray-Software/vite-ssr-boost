@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
+import compressResponse from '@node/compress-response';
 import writeFetchResponse from '@node/write-fetch-response';
 
 describe('writeFetchResponse', () => {
@@ -80,6 +81,54 @@ describe('writeFetchResponse', () => {
     await writeFetchResponse(res as never, new Response(body));
 
     expect(cancel).toHaveBeenCalledWith(error);
+    expect(res.destroy).toHaveBeenCalledWith(error);
+  });
+
+  /**
+   * Response whose every write and destroy throws, as a broken transport can.
+   */
+  const createThrowingResponse = (error: Error) =>
+    Object.assign(new EventEmitter(), {
+      appendHeader: vi.fn(),
+      destroy: vi.fn(() => {
+        throw new Error('destroy failed');
+      }),
+      destroyed: false,
+      end: vi.fn(),
+      headersSent: false,
+      setHeader: vi.fn(),
+      statusCode: 0,
+      writableEnded: false,
+      write: vi.fn(() => {
+        throw error;
+      }),
+    });
+
+  it('settles when destroying a failed Web body response throws', async () => {
+    const cancel = vi.fn();
+    const error = new Error('transport failed');
+    const body = new ReadableStream<Uint8Array>({
+      cancel,
+      pull: (controller) => controller.enqueue(new Uint8Array([1])),
+    });
+    const res = createThrowingResponse(error);
+
+    await expect(writeFetchResponse(res as never, new Response(body))).resolves.toBeUndefined();
+    expect(cancel).toHaveBeenCalledWith(error);
+    expect(res.destroy).toHaveBeenCalledWith(error);
+  });
+
+  it('settles when destroying a failed encoded response throws', async () => {
+    const error = new Error('transport failed');
+    const res = createThrowingResponse(error);
+    const response = compressResponse(
+      new Request('https://example.com', { headers: { 'Accept-Encoding': 'gzip' } }),
+      new Response('x'.repeat(4096)),
+      true,
+    );
+
+    await expect(writeFetchResponse(res as never, response)).resolves.toBeUndefined();
+    expect(res.write).toHaveBeenCalled();
     expect(res.destroy).toHaveBeenCalledWith(error);
   });
 });

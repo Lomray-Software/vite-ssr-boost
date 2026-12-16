@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import compressResponse, {
   createEdgeCompression,
+  isIdentityRefused,
   mergeVary,
   negotiateEncoding,
   resolveCompression,
@@ -261,6 +262,248 @@ describe('adapter compression', () => {
 
     expect(response.headers.get('content-encoding')).toBe('deflate');
   });
+
+  it('answers 406 when the client refuses identity and every offered coding', async () => {
+    const cancel = vi.fn();
+    const source = new ReadableStream<Uint8Array>({
+      cancel,
+      pull: (controller) => controller.enqueue(new Uint8Array(2048)),
+    });
+    const original = new Response(source, {
+      headers: {
+        ETag: '"a"',
+        'Content-Length': '2048',
+        'Content-Type': 'text/html',
+        'Set-Cookie': 'one=1; Path=/',
+      },
+    });
+    const response = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'br, *;q=0' } }),
+      original,
+      true,
+    );
+    const body = 'Not Acceptable. Available content codings: gzip, deflate.';
+
+    expect(response.status).toBe(406);
+    expect(response.headers.get('content-encoding')).toBeNull();
+    expect(response.headers.get('etag')).toBeNull();
+    expect(response.headers.get('vary')).toBe('Accept-Encoding');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(response.headers.get('content-length')).toBe(String(body.length));
+    expect(response.headers.getSetCookie()).toEqual(['one=1; Path=/']);
+    expect(await response.text()).toBe(body);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('answers a refused HEAD with a bodiless 406 and names only the pinned format', () => {
+    const response = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'deflate, *;q=0' }, method: 'HEAD' }),
+      new Response(null, { headers: { 'Content-Type': 'text/html' } }),
+      { format: 'gzip' },
+    );
+
+    expect(response.status).toBe(406);
+    expect(response.headers.get('content-length')).toBe(
+      String('Not Acceptable. Available content codings: gzip.'.length),
+    );
+    expect(response.body).toBeNull();
+  });
+
+  it('encodes a small body when identity is refused', async () => {
+    const response = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'gzip, identity;q=0' } }),
+      new Response('small', { headers: { 'Content-Length': '5' } }),
+      true,
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-encoding')).toBe('gzip');
+    expect(response.headers.get('content-length')).toBeNull();
+    expect(await decompress(response, 'gzip')).toBe('small');
+  });
+
+  it('keeps redirects, errors and other methods when identity is refused', async () => {
+    const headers = { 'Accept-Encoding': 'identity;q=0' };
+    const cases = [
+      new Response('moved', { status: 302, headers: { Location: '/next' } }),
+      new Response('missing', { status: 404 }),
+    ];
+
+    cases.forEach((original) => {
+      const response = compressResponse(new Request(origin, { headers }), original, true);
+
+      expect(response.status).toBe(original.status);
+      expect(response.headers.get('content-encoding')).toBeNull();
+      expect(response.headers.get('vary')).toBe('Accept-Encoding');
+    });
+
+    const created = compressResponse(
+      new Request(origin, { body: 'item', headers, method: 'POST' }),
+      new Response('created', {
+        status: 201,
+        headers: { Location: '/items/1', 'Content-Length': '7' },
+      }),
+      true,
+    );
+
+    expect(created.status).toBe(201);
+    expect(created.headers.get('location')).toBe('/items/1');
+    expect(created.headers.get('content-length')).toBe('7');
+    expect(await created.text()).toBe('created');
+  });
+
+  it('keeps a 304 when identity is refused, whatever its GET would get', () => {
+    const request = new Request(origin, { headers: { 'Accept-Encoding': 'br, *;q=0' } });
+    const html = { 'Content-Type': 'text/html', ETag: '"a"' };
+    const preEncoded = new Response('x'.repeat(2048), {
+      headers: { ...html, 'Content-Encoding': 'br' },
+    });
+    const image = new Response('png', { headers: { 'Content-Type': 'image/png', ETag: '"b"' } });
+
+    expect(compressResponse(request, preEncoded, true)).toBe(preEncoded);
+    expect(compressResponse(request, image, true)).toBe(image);
+    expect(
+      compressResponse(request, new Response('x'.repeat(2048), { headers: html }), true).status,
+    ).toBe(406);
+
+    [html, { ETag: '"b"' }].forEach((headers) => {
+      const notModified = compressResponse(
+        request,
+        new Response(null, { status: 304, headers }),
+        true,
+      );
+
+      expect(notModified.status).toBe(304);
+      expect(notModified.headers.get('etag')).toBe(headers.ETag);
+      expect(notModified.headers.get('vary')).toBe('Accept-Encoding');
+    });
+  });
+
+  it('drops digests of the original bytes from a 406 and an encoded answer', () => {
+    const digests = { 'Content-Digest': 'sha-256=:a:', 'Repr-Digest': 'sha-256=:a:' };
+    const create = (): Response => new Response('x'.repeat(2048), { headers: digests });
+    const answer = (accept: string): Response =>
+      compressResponse(
+        new Request(origin, { headers: { 'Accept-Encoding': accept } }),
+        create(),
+        true,
+      );
+    const refused = answer('br, *;q=0');
+    const encoded = answer('gzip');
+    const identity = answer('identity');
+
+    expect(refused.status).toBe(406);
+    expect(encoded.headers.get('content-encoding')).toBe('gzip');
+    [refused, encoded].forEach((response) => {
+      expect(response.headers.get('content-digest')).toBeNull();
+      expect(response.headers.get('repr-digest')).toBeNull();
+    });
+    expect(identity.headers.get('content-digest')).toBe(digests['Content-Digest']);
+    expect(identity.headers.get('repr-digest')).toBe(digests['Repr-Digest']);
+  });
+
+  it('gives a GET and its HEAD the same answer when identity is refused', () => {
+    const cases = [
+      // Unknown length: negotiated as if it had content.
+      [null, null, 406],
+      // Declared empty content is negotiated as well.
+      ['', '0', 406],
+      ['x'.repeat(2048), '2048', 406],
+    ] as const;
+
+    cases.forEach(([body, length, status]) => {
+      const headers: HeadersInit = length === null ? {} : { 'Content-Length': length };
+
+      ['GET', 'HEAD'].forEach((method) => {
+        const response = compressResponse(
+          new Request(origin, { headers: { 'Accept-Encoding': '*;q=0' }, method }),
+          new Response(method === 'HEAD' ? null : body, { headers }),
+          true,
+        );
+
+        expect(response.status, `${method} ${String(length)}`).toBe(status);
+        expect(response.headers.get('content-encoding')).toBeNull();
+      });
+    });
+  });
+
+  it('refuses an empty GET and a HEAD that omits its length alike', () => {
+    const answer = (method: string, response: Response): number =>
+      compressResponse(
+        new Request(origin, { headers: { 'Accept-Encoding': '*;q=0' }, method }),
+        response,
+        true,
+      ).status;
+
+    expect(answer('GET', new Response('', { headers: { 'Content-Length': '0' } }))).toBe(406);
+    expect(answer('HEAD', new Response(null))).toBe(406);
+  });
+
+  it('encodes a bodiless GET like its HEAD when identity is refused', async () => {
+    const answer = (method: string): Response =>
+      compressResponse(
+        new Request(origin, { headers: { 'Accept-Encoding': 'gzip, identity;q=0' }, method }),
+        new Response(null, { headers: { ETag: '"a"' } }),
+        true,
+      );
+    const get = answer('GET');
+    const head = answer('HEAD');
+
+    [get, head].forEach((response) => {
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-encoding')).toBe('gzip');
+      expect(response.headers.get('etag')).toBe('W/"a"');
+    });
+    expect(head.body).toBeNull();
+    expect(await decompress(get, 'gzip')).toBe('');
+  });
+
+  it('encodes declared empty content when identity is refused', async () => {
+    const response = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'gzip, identity;q=0' } }),
+      new Response('', { headers: { 'Content-Length': '0' } }),
+      true,
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-encoding')).toBe('gzip');
+    expect(response.headers.get('content-length')).toBeNull();
+    expect(await decompress(response, 'gzip')).toBe('');
+  });
+
+  it('passes untouched responses through when identity is refused', () => {
+    const image = new Response('png', { headers: { 'Content-Type': 'image/png' } });
+
+    expect(
+      compressResponse(
+        new Request(origin, { headers: { 'Accept-Encoding': '*;q=0' } }),
+        image,
+        true,
+      ),
+    ).toBe(image);
+  });
+});
+
+describe('isIdentityRefused', () => {
+  it.each([
+    [null, false],
+    ['', false],
+    ['gzip', false],
+    ['identity', false],
+    ['identity;q=0', true],
+    ['IDENTITY;Q=0', true],
+    ['identity;q=0.0', true],
+    ['identity;q=0, identity;q=0.5', false],
+    ['*;q=0', true],
+    ['gzip, *;q=0', true],
+    ['*;q=0, identity', false],
+    ['*;q=0, identity;q=0.1', false],
+    ['*;q=0.5, identity;q=0', true],
+    ['identity;q=abc', true],
+  ])('reads %j as %j', (header, expected) => {
+    expect(isIdentityRefused(header)).toBe(expected);
+  });
 });
 
 describe('negotiateEncoding', () => {
@@ -303,6 +546,10 @@ describe('negotiateEncoding', () => {
     ['gzip;q = 0.9, br;q=0.5', 'gzip'],
     ['gzip;q=, deflate;q=0.5', 'deflate'],
     ['gzip;qux=1', 'gzip'],
+    ['*;q=0', undefined],
+    ['identity;q=0', undefined],
+    ['gzip;q=0, identity;q=0', undefined],
+    ['gzip, identity;q=0', 'gzip'],
   ])('negotiates %j as %j', (header, expected) => {
     expect(negotiateEncoding(header, all)).toBe(expected);
   });

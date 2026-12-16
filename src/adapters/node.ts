@@ -6,7 +6,7 @@ import createRequest from '@node/create-request';
 import type { TIncomingMessage, TServerResponse } from '@node/http';
 import createRequestSignal from '@node/request-signal';
 import writeEarlyHints from '@node/write-early-hints';
-import writeFetchResponse from '@node/write-fetch-response';
+import writeFetchResponse, { destroyResponse } from '@node/write-fetch-response';
 
 type TNext = (error?: unknown) => void;
 type TNodeHandler = (req: TIncomingMessage, res: TServerResponse, next?: TNext) => Promise<void>;
@@ -68,7 +68,7 @@ const adapterNode = (
       if (next) {
         next(error);
       } else if (res.headersSent) {
-        res.destroy(error as Error);
+        destroyResponse(res, error as Error);
       } else {
         res.statusCode = 500;
         res.end('Internal Server Error');
