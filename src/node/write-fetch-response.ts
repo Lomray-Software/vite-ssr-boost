@@ -16,6 +16,22 @@ const closedEarly = (): Error => new Error('Response body closed before it ended
 const ignore = (): void => undefined;
 
 /**
+ * Fail a response without letting the transport throw out of a listener or a settled write: a
+ * response that throws even while it is destroyed has nothing left to send.
+ */
+const destroyResponse = (res: TServerResponse, error?: Error): void => {
+  if (res.destroyed) {
+    return;
+  }
+
+  try {
+    res.destroy(error);
+  } catch {
+    // Nothing more can reach the client; the caller still settles.
+  }
+};
+
+/**
  * Write Fetch status and headers while preserving existing transport cookies.
  */
 const writeFetchHeaders = (res: TServerResponse, response: Response): void => {
@@ -128,9 +144,7 @@ const writeNodeBody = (res: TServerResponse, source: Readable): Promise<void> =>
           }
         }
       } catch (error) {
-        if (!res.destroyed) {
-          res.destroy(error as Error);
-        }
+        destroyResponse(res, error as Error);
       } finally {
         resolve();
       }
@@ -284,16 +298,13 @@ const writeFetchResponse = async (res: TServerResponse, response: Response): Pro
     }
   } catch (error) {
     await reader.cancel(error).catch(() => undefined);
-
-    if (!res.destroyed) {
-      res.destroy(error as Error);
-    }
+    destroyResponse(res, error as Error);
   } finally {
     res.off('close', onClose);
     reader.releaseLock();
   }
 };
 
-export { writeFetchHeaders };
+export { destroyResponse, writeFetchHeaders };
 
 export default writeFetchResponse;

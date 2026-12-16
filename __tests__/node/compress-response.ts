@@ -131,6 +131,32 @@ describe('Node streaming compression', () => {
     expect(none.headers.get('vary')).toBe('Accept-Encoding');
   });
 
+  it('answers 406 when identity is refused and no Node coding fits', async () => {
+    const all = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'identity;q=0' } }),
+      new Response('x'.repeat(2048)),
+      true,
+    );
+    const pinned = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'br, *;q=0' } }),
+      new Response('x'.repeat(2048)),
+      { format: 'gzip' },
+    );
+    const brOnly = compressResponse(
+      new Request(origin, { headers: { 'Accept-Encoding': 'br, *;q=0' } }),
+      new Response('x'.repeat(2048)),
+      true,
+    );
+
+    expect(all.status).toBe(406);
+    expect(await all.text()).toBe('Not Acceptable. Available content codings: br, gzip, deflate.');
+    expect(pinned.status).toBe(406);
+    expect(await pinned.text()).toBe('Not Acceptable. Available content codings: gzip.');
+    expect(brOnly.status).toBe(200);
+    expect(brOnly.headers.get('content-encoding')).toBe('br');
+    await brOnly.body?.cancel();
+  });
+
   it('applies the configured Brotli quality and gzip level', async () => {
     const html = `<html><body>${'<div class="row">content</div>'.repeat(2000)}</body></html>`;
     /**
