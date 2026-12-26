@@ -17,7 +17,7 @@ const bundled = (name, ids, reason) => ids.map((id) => ({ id, name, path: npmBun
 export const allowed = [
   ...bundled(
     'glob',
-    ['GHSA-3g3m-2fjr-6pw4', 'GHSA-qxr8-q827-836c', 'GHSA-c6wh-w8c3-cv3g'],
+    ['GHSA-3g3m-2fjr-6pw4', 'GHSA-qxr8-q827-836c'],
     'glob 13 bundled in npm 11/12, release tooling only',
   ),
   ...bundled(
@@ -53,6 +53,16 @@ export const allowed = [
       'GHSA-343g-5v7x-x325',
     ],
     'tar 7 bundled in npm 11/12, no npm release on tar 8 yet, release tooling only',
+  ),
+  ...bundled(
+    'postcss-selector-parser',
+    ['GHSA-67xj-gfww-g738'],
+    'postcss-selector-parser 7.1.6 bundled in npm 12, release tooling only',
+  ),
+  ...bundled(
+    'promzard',
+    ['GHSA-fc4x-77cm-c82f'],
+    'promzard 4 bundled in npm 12 for "npm init", no patched version yet, release tooling only',
   ),
 ];
 
