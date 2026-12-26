@@ -363,6 +363,39 @@ describe('SsrManifest', () => {
     );
   });
 
+  it('links assets of a lazy route outside the root and accepts a static one', () => {
+    const writeFileSync = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => undefined);
+    vi.spyOn(fs, 'existsSync').mockImplementation((file) =>
+      ['/shared/lazy.tsx', '/shared/ui.tsx'].includes(String(file)),
+    );
+    vi.spyOn(fs, 'statSync').mockReturnValue({ isFile: () => true } as never);
+    const manifest = SsrManifest.get(createConfig(), {
+      buildDir: 'dist',
+    }) as unknown as TSsrManifestPrivate;
+    parseMock.mockReturnValue([
+      { import: '/shared/ui', children: [], index: 0 },
+      { import: '/shared/lazy', children: [], index: 1 },
+    ]);
+    vi.spyOn(manifest, 'loadClientManifest').mockReturnValue({
+      '../shared/lazy.tsx': { file: 'assets/lazy.js', css: ['assets/lazy.css'], name: 'lazy' },
+    });
+
+    manifest.buildRoutesManifest();
+
+    const [, json] = writeFileSync.mock.calls.find(([file]) =>
+      String(file).endsWith('/server/assets-manifest.json'),
+    )!;
+    const result = JSON.parse(json as string) as Record<string, { url: string }[]>;
+
+    expect(result['0']).toEqual([]);
+    expect(result['1'].map(({ url }) => url)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('assets/lazy.css'),
+        expect.stringContaining('assets/lazy.js'),
+      ]),
+    );
+  });
+
   it('keeps server-only builds working without a client output directory', () => {
     const writeFileSync = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => undefined);
     vi.spyOn(fs, 'existsSync').mockReturnValue(false);

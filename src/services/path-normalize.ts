@@ -85,7 +85,36 @@ class PathNormalize {
       return fullPath;
     }
 
-    return fullPath.replace(root, '').replace(/^(\/)|(\/)$/g, '');
+    const outsidePath = this.getOutsidePath(root, fullPath);
+
+    if (outsidePath) {
+      return outsidePath;
+    }
+
+    const rootPath = root.split(path.win32.sep).join(path.posix.sep).replace(/\/$/, '');
+    const isInside = fullPath === rootPath || fullPath.startsWith(`${rootPath}/`);
+
+    return (isInside ? fullPath.slice(rootPath.length) : fullPath).replace(/^(\/)|(\/)$/g, '');
+  }
+
+  /**
+   * Path of an existing file outside the root, relative to the root as Vite keys it in the manifest.
+   * `/src/page` may also be relative to the Vite root, which Vite tries before the file system.
+   */
+  protected getOutsidePath(root: string, fullPath: string): string | undefined {
+    if (!path.isAbsolute(fullPath)) {
+      return;
+    }
+
+    const relativePath = path.relative(root, fullPath).split(path.win32.sep).join(path.posix.sep);
+
+    const isOutside = relativePath === '..' || relativePath.startsWith('../');
+
+    if (!isOutside || this.findAppFile(path.join(root, fullPath)) || !this.findAppFile(fullPath)) {
+      return;
+    }
+
+    return relativePath;
   }
 
   /**
